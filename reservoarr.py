@@ -43,6 +43,7 @@ ask the Upstream to reconnect. An outage that outlasts the reservoir ends the
 process, once per URL per half hour, so Dispatcharr acts on it. Settings are module constants read from
 the environment at import.
 """
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -1712,7 +1713,38 @@ class Upstream:
             self.ingest(d)
 
 
-def pass_stream_info(header, line):
+class BridgeDiagnostics:
+    """Send optional FFmpeg diagnostics without blocking the media reader."""
+
+    def __init__(self):
+        self.link = None
+        self.header = None
+        self.lock = threading.Lock()
+
+    def attach(self, link):
+        with self.lock:
+            self.link = link
+            if self.header:
+                self._send(self.header)
+
+    def send(self, text, *, header=False):
+        with self.lock:
+            if header:
+                self.header = text
+            self._send(text)
+
+    def _send(self, text):
+        if self.link is None:
+            return
+        # TS packets begin with 0x47. Keep control messages below the
+        # bridge's receive limit and drop diagnostics under backpressure.
+        message = b"D" + text.encode("utf-8", "replace")
+        if len(message) <= 65536:
+            with contextlib.suppress(OSError):
+                self.link.send(message, socket.MSG_DONTWAIT)
+
+
+def pass_stream_info(header, line, diagnostics=None):
     """RESV_STREAM_INFO: one info line of ffmpeg's. Collects the input's
     description in `header` and writes it to stderr, without our prefix, at the
     `Output #` line that ends it (ffmpeg prints one per process). Without a
@@ -1723,14 +1755,18 @@ def pass_stream_info(header, line):
         if any(": Video: " in track for track in header):
             for out in (*header, line):
                 log(f"ffmpeg: {out}", stderr=False)
-            write_stderr("\n".join((*header, line)) + "\n")
+            text = "\n".join((*header, line)) + "\n"
+            if diagnostics is None:
+                write_stderr(text)
+            else:
+                diagnostics.send(text, header=True)
         else:
             log("stream info not passed on: ffmpeg found no video size at the start of this tune")
     elif line.startswith("Input #") or PROBED_TRACK_RE.match(line):
         header.append(line)
 
 
-def stderr_watcher(ff, on_corrupt):
+def stderr_watcher(ff, on_corrupt, diagnostics=None):
     """Relay ffmpeg stderr (Dispatcharr's logger reads ours) and hand the dts
     and stream of every `Packet corrupt` line to on_corrupt (the corrupt-loop
     detector)."""
@@ -1746,13 +1782,16 @@ def stderr_watcher(ff, on_corrupt):
             line = tag[1] + line[tag.end():]
             # ffmpeg prints a last progress line even with -nostats
             if tag[2] == "info" and not (FFMPEG_STATS and line.startswith("frame=")):
-                pass_stream_info(header, line.strip())
+                pass_stream_info(header, line.strip(), diagnostics)
                 line = ""                                             # not for the log; the corrupt check below still runs
         if line:
             # The progress line is for Dispatcharr's watchdog, not for the
             # journal: at two lines a second it would rotate delaybuf.log
             # away from under the cushion telemetry it exists to keep.
-            log(f"ffmpeg: {line}", file=not line.startswith("frame="))
+            if diagnostics is not None and FFMPEG_STATS and line.startswith("frame="):
+                diagnostics.send(line + "\n")
+            else:
+                log(f"ffmpeg: {line}", file=not line.startswith("frame="))
         m = pat.search(raw)
         if m:
             on_corrupt(int(m.group(2)), int(m.group(1)))
@@ -2267,6 +2306,7 @@ class Stream:
         self.reservoir = Reservoir(self.stop)
         self.upstream = Upstream(url, ua, self.reservoir, self.parser, self.stop)
         self.detector = CorruptionDetector()
+        self.diagnostics = None
         self.decode = None                                            # DecodeMonitor when RESV_DECODE_MONITOR=1
         self.start_s = 0.0                                            # content position of the first release
 
@@ -2293,7 +2333,7 @@ class Stream:
         reservoir empty nothing writes to its stdin, so the dead pipe went
         unnoticed and the channel sat on dead air instead of ending, which is
         what lets Dispatcharr retry or fail over."""
-        stderr_watcher(ff, self.upstream.register_corrupt)
+        stderr_watcher(ff, self.upstream.register_corrupt, self.diagnostics)
         if self.stop.is_set():
             return
         try:
@@ -3059,6 +3099,8 @@ def relay_bridges(listener, link, reader, stream, rotation):
     try:
         if rotation.flushes_packets and link is not None:
             pipe = RelayPipe(link, False)
+        if stream.diagnostics is not None:
+            stream.diagnostics.attach(link)
         while not stream.stop.is_set():
             if link is None:
                 rotation.detached.set()
@@ -3093,6 +3135,8 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 else:
                     tail = history.rewind(state, rotation.origin)
                 pending[:0] = tail
+                if stream.diagnostics is not None:
+                    stream.diagnostics.attach(link)
                 log(f"failover: bridge replaced, replaying {len(tail)} unpublished bytes")
                 rotation.replacement = target, url, ua
                 rotation.detached.clear()
@@ -3154,6 +3198,8 @@ def serve_channel(listener, channel):
         raise ValueError("cannot identify Dispatcharr session")
     rotation = Rotation(api, initial, flushes_packets=api.flushes_packets())
     stream = Stream(url, ua)
+    if STREAM_INFO or FFMPEG_STATS:
+        stream.diagnostics = BridgeDiagnostics()
     stream.upstream = SwitchingUpstream(url, ua, stream.reservoir, stream.parser, stream.stop)
     stream.upstream.rotation = rotation
     reader, writer = os.pipe()
@@ -3209,6 +3255,9 @@ def run_dispatcharr_input():
         while data := link.recv(65536):
             if data == b"P":  # control message, never a whole TS packet
                 socket.send_fds(link, [b"P"], [sys.stdout.fileno()])
+                continue
+            if data.startswith(b"D"):
+                write_stderr(data[1:].decode("utf-8", "replace"))
                 continue
             write_all(sys.stdout.buffer, data)
             sys.stdout.buffer.flush()

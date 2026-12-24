@@ -184,6 +184,7 @@ def test_switch_with_backlogged_pipe(resv, bridges, stream, rotation, tmp_path):
     """A killed input leaves both unread pipe data and unsent worker data."""
     listener, connect = bridges
     rotation.flushes_packets = True
+    stream.diagnostics = resv.BridgeDiagnostics()
     rotation.api.status.return_value["buffer_index"] = 1  # a very short published block
     source = tmp_path / "feed.ts"
     data = b"".join(ts(256, i % 16, i % 251) for i in range(8192))
@@ -204,11 +205,17 @@ def test_switch_with_backlogged_pipe(resv, bridges, stream, rotation, tmp_path):
     try:
         with transfer(peer) as pipe:
             assert select_ready(pipe)
+            stream.diagnostics.send("Input #0\n", header=True)
+            assert peer.recv(100) == b"DInput #0\n"
             # Only seven whole packets are published. Drop the partial eighth.
             assert pipe.read(188 * 7 + 91) == data[:188 * 7 + 91]
         peer.close()
         output = bytearray()
-        with transfer(connect()) as pipe:
+        replacement = connect()
+        with transfer(replacement) as pipe:
+            assert replacement.recv(100) == b"DInput #0\n"
+            stream.diagnostics.send("frame=1 speed=1x\n")
+            assert replacement.recv(100) == b"Dframe=1 speed=1x\n"
             while select_ready(pipe):
                 piece = pipe.read(8192)
                 if not piece:

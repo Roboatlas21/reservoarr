@@ -59,7 +59,8 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
         cmd = [sys.executable, str(RESERVOIR), f"{url}/{source}.ts", "test-agent"]
         if modern:
             path.touch()
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env)
+            with (tmp_path / f"{source}.stderr").open("wb") as err:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, env=env)
             bridges.append(proc)
             readers.append(threading.Thread(target=drain, args=(proc, path), daemon=True))
             readers[-1].start()
@@ -164,6 +165,8 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
         env = dict(os.environ, RESV_FAILOVER="1", RESV_CHANNEL_ID=str(server.server_port),
                    RESV_API_PORT=str(server.server_port), RESV_API_KEY_FILE=str(key),
                    RESV_LOG_DIR=str(tmp_path), RESV_TARGET_S="30", RESV_DRY_EXIT_S="12")
+        if modern and not stop_during_open:
+            env.update(RESV_STREAM_INFO="1", RESV_FFMPEG_STATS="1", RESV_START_AT_KEYFRAME="1")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         contender = resv.ProfileGuard()
         try:
@@ -171,6 +174,10 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
             deadline = time.monotonic() + 10
             while (tmp_path / "1").stat().st_size < chunk and time.monotonic() < deadline:
                 time.sleep(0.05)
+            if modern and not stop_during_open:
+                first_stats = tmp_path / "1.stderr"
+                while b"speed=" not in first_stats.read_bytes() and time.monotonic() < deadline:
+                    time.sleep(0.05)
             primary_ready.set()
             if stop_during_open:
                 assert opening.wait(12), log.read_text()
@@ -189,6 +196,15 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
                 while not (tmp_path / "2").stat().st_size and time.monotonic() < deadline:
                     time.sleep(0.05)
                 assert (tmp_path / "2").stat().st_size > 0
+                if modern:
+                    for source in (1, 2):
+                        output = tmp_path / f"{source}.stderr"
+                        deadline = time.monotonic() + 3
+                        while b"speed=" not in output.read_bytes() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        stderr = output.read_bytes()
+                        assert b"Input #0" in stderr and b"Video:" in stderr
+                        assert b"frame=" in stderr and b"speed=" in stderr
             assert calls == ["/1.ts", "/2.ts"] and peak == 1
             assert published > 0 and len(bridges) == 2
             assert log.read_text().count("prefill done") == 1

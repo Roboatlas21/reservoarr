@@ -7,7 +7,7 @@ from environment variables. Automatic failover is a separate opt-in profile
 setting. Container environment variables do not reach the script
 (Dispatcharr starts its workers through `su -`); they go in a stream profile
 with command `/usr/bin/env`.
-See https://github.com/Roboatlas21/reservoarr/blob/b290128ab8321e91c3b1db94097e59d62d8e4a5a/docs/TUNABLES.md.
+See https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/TUNABLES.md.
 
 If the script can't be installed the plugin still loads: an exception from
 Plugin() leaves the user with "This plugin has no configurable settings" and the
@@ -34,9 +34,9 @@ logger = logging.getLogger(__name__)
 class Plugin:
     name = "Reservoarr Failover"
     version = "6.13.0"
-    description = "Roboatlas21 fork b290128. Automatic failover with one active feed per channel, a 30s buffer target, 12s dry exit, stereo AAC and audio gap filling."
+    description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a 30s buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
-    help_url = "https://github.com/Roboatlas21/reservoarr/blob/b290128ab8321e91c3b1db94097e59d62d8e4a5a/docs/FAILOVER.md"
+    help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
 
     dst_dir = "/data/reservoarr_failover"
     dst_script = dst_dir + "/reservoarr.py"
