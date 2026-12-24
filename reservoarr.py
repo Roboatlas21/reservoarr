@@ -2589,6 +2589,15 @@ class Rotation:
     def matches(self, state, source):
         return self.active_session(state) and state.get("stream_id") == source
 
+    def has_viewers(self):
+        try:
+            state = self.api.status()
+        except ApiFailure as exc:
+            if exc.args[0] == 404:
+                return False
+            raise
+        return bool(state.get("client_count")) and self.active_session(state)
+
     def advance(self, upstream):
         """After EOF, read failure or stall. A rejected candidate never counts as failed."""
         try:
@@ -2859,16 +2868,81 @@ def check_peer(link):
         raise PermissionError("unexpected local peer")
 
 
-def accept_bridge(listener):
-    link, _ = listener.accept()
+def queue_bridge(listener, waiting):
+    try:
+        link, _ = listener.accept()
+    except (BlockingIOError, ConnectionAbortedError):
+        return
     try:
         check_peer(link)
-        link.settimeout(2)
-        url, ua = json.loads(link.recv(65536))
-        return link, url, ua
-    except Exception:
+        link.setblocking(False)
+    except OSError:
         link.close()
-        raise
+        return
+    # Bound the number of silent peers without locking out a new command.
+    if len(waiting) >= 8:
+        oldest = next(iter(waiting))
+        del waiting[oldest]
+        oldest.close()
+    waiting[link] = time.monotonic() + 2
+
+
+def bridge_hello(link):
+    data = link.recv(65537)
+    # The bridge sends exactly one message, then only receives media.
+    # A readable socket here already closed or sent an extra message.
+    if not data or len(data) > 65536 or select.select([link], [], [], 0)[0]:
+        raise ValueError("invalid bridge exchange")
+    hello = json.loads(data)
+    if not (isinstance(hello, list) and len(hello) == 2
+            and all(isinstance(value, str) for value in hello) and hello[0]):
+        raise ValueError("invalid bridge greeting")
+    return hello
+
+
+def accept_bridge(listener, timeout=5, *, active=None):
+    """Wait for one valid local bridge within the original attach window."""
+    listener.setblocking(False)
+    start = time.monotonic()
+    deadline = start + timeout
+    check_at = start + 0.2 if active is not None else deadline
+    waiting = {}
+    try:
+        while (now := time.monotonic()) < deadline:
+            if active is not None and now >= check_at:
+                if not active():
+                    return None
+                check_at = time.monotonic() + 0.2
+                continue
+            # An idle peer must not monopolize a shorter manual switch window.
+            wake = min(deadline, check_at, *waiting.values())
+            ready = select.select([*waiting, listener], [], [], max(0, wake - now))[0]
+            now = time.monotonic()
+            if now >= deadline:
+                return None
+            for link, expires in list(waiting.items()):
+                if now >= expires:
+                    del waiting[link]
+                    link.close()
+                    continue
+                if link not in ready:
+                    continue
+                try:
+                    url, ua = bridge_hello(link)
+                except BlockingIOError:
+                    continue
+                except (OSError, ValueError, RecursionError):
+                    del waiting[link]
+                    link.close()
+                    continue
+                del waiting[link]
+                return link, url, ua
+            if listener in ready:
+                queue_bridge(listener, waiting)
+        return None
+    finally:
+        for link in waiting:
+            link.close()
 
 
 def relay_bridges(listener, link, reader, stream, rotation):
@@ -2893,19 +2967,11 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 # Dispatcharr can stop during a switch, before launching
                 # the replacement command. Don't tie up the old slot for
                 # the entire attach timeout when the session is gone.
-                deadline = time.monotonic() + (1.5 if manual else 5)
-                while not select.select([listener], [], [], 0.2)[0]:
-                    if stream.stop.is_set() or time.monotonic() >= deadline:
-                        return
-                    try:
-                        state = rotation.api.status()
-                    except ApiFailure as exc:
-                        if exc.args[0] == 404:
-                            return
-                        raise
-                    if not state.get("client_count") or not rotation.active_session(state):
-                        return
-                link, url, ua = accept_bridge(listener)
+                replacement = accept_bridge(listener, 1.5 if manual else 5,
+                                            active=lambda: not stream.stop.is_set() and rotation.has_viewers())
+                if replacement is None:
+                    return
+                link, url, ua = replacement
                 state = rotation.api.status()
                 target = rotation.expected or state.get("stream_id")
                 if not target or not rotation.matches(state, target) or state["url"] != url:
@@ -2916,7 +2982,11 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 rotation.replacement = target, url, ua
                 rotation.detached.clear()
                 rotation.attached.set()
-            ready = select.select([link, reader], [], [], 0 if len(pending) >= 188 else 0.25)[0]
+            # Pause the pipe when the bridge is full. Keep watching for
+            # disconnects and shutdown without timing out a slow consumer.
+            sending = len(pending) >= 188
+            ready, writable, _ = select.select([link] if sending else [link, reader],
+                                               [link] if sending else [], [], 0.25)
             if link in ready:
                 link.close()
                 link = None
@@ -2926,16 +2996,20 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 if not piece:
                     break
                 pending.extend(piece)
-            while len(pending) >= 188:
+            if link in writable:
                 packet = pending[:min(188 * 16, len(pending) // 188 * 188)]
                 try:
-                    link.sendall(packet)
+                    sent = link.send(packet)
+                except BlockingIOError:
+                    continue
                 except (BrokenPipeError, ConnectionResetError):
                     link.close()
                     link = None
-                    break
+                    continue
+                if sent != len(packet):  # SOCK_SEQPACKET messages are atomic.
+                    raise OSError("incomplete bridge packet")
                 history.record(packet)
-                del pending[:len(packet)]
+                del pending[:sent]
     except Exception as exc:
         log(f"failover: stopped unsafe handoff ({type(exc).__name__})")
     finally:
@@ -2948,8 +3022,11 @@ def relay_bridges(listener, link, reader, stream, rotation):
 
 
 def serve_channel(listener, channel):
-    listener.settimeout(5)
-    link, url, ua = accept_bridge(listener)
+    bridge = accept_bridge(listener)
+    if bridge is None:
+        log("failover: timed out waiting for input command")
+        return
+    link, url, ua = bridge
     api = Dispatcharr(channel)
     initial = api.status()
     if not initial.get("stream_id") or initial.get("url") != url or float(initial["started_at"]) <= 0:
