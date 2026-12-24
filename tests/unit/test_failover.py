@@ -201,3 +201,20 @@ def test_low_reserve_uses_silence_and_media_time(resv, stream):
     up.probe = resv.TsParser()
     up.last_arrival = 57
     assert up.stalled(58)  # bytes without a usable video start
+
+
+def test_reader_waiting_for_space_is_not_a_stall(resv, stream, monkeypatch):
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    up.opened = 10
+    up.last_arrival = 10
+    up.processing = True
+    monkeypatch.setattr(resv, "MAX_BYTES", 188)
+    up.reservoir.put(bytes(188))
+    assert not up.stalled(40)
+    up.reservoir.take(timeout=0)
+    assert not up.reservoir.full
+    assert not up.stalled(40)
+    up.last_arrival = 40
+    up.processing = False
+    assert not up.stalled(41)
+    assert up.stalled(65)

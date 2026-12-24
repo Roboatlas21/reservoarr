@@ -8,6 +8,11 @@ Defaults are calibrated against real incidents (see the [CHANGELOG](../CHANGELOG
 
 Put them in the stream profile, in front of the script, with `/usr/bin/env`:
 
+The examples use **Reservoarr Failover**. For **stock Reservoarr**, substitute
+`/data/reservoarr/reservoarr.py` for `/data/reservoarr_failover/reservoarr.py`.
+To keep automatic switching enabled when tuning the fork, start with the
+[failover profile parameters](FAILOVER.md#setup) and edit the desired values.
+
 | Field | Value |
 |---|---|
 | Command | `/usr/bin/env` |

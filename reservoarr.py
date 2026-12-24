@@ -1472,6 +1472,7 @@ class Upstream:
         self.corrupt_seen = deque()                                   # (monotonic ts, dts) from ffmpeg stderr
         self.arrived_total = 0                                        # bytes off the wire, held replay and dropped partials included
         self.last_arrival = None                                      # monotonic time of the last of them
+        self.processing = False                                      # read completed, still handing data to the reservoir
         self.max_gap = 0.0                                            # longest wait between reads since take_max_gap()
         self.reconnects = 0
         self.backoff = 1
@@ -1690,8 +1691,12 @@ class Upstream:
                     self.max_gap = max(self.max_gap, now - self.last_arrival)
                 self.last_arrival = now
                 self.arrived_total += len(d)
-                self.pass_on(aligner.feed(d))
-                self.last_arrival = time.monotonic()                  # a put() blocked on a full reservoir is not a gap
+                self.processing = True
+                try:
+                    self.pass_on(aligner.feed(d))
+                finally:
+                    self.last_arrival = time.monotonic()              # a put() blocked on a full reservoir is not a gap
+                    self.processing = False
         finally:
             with self.lock:
                 self.response = None
@@ -2867,6 +2872,10 @@ class SwitchingUpstream(Upstream):
             super().pass_on(data)
 
     def stalled(self, now):
+        # A take() can free space before the fetcher wakes and updates its
+        # arrival time. Wait until the entire read has been handed off.
+        if self.processing or self.reservoir.full:
+            return False
         gap = now - max(self.last_arrival or self.opened, self.opened)
         sample = self.cushion
         low = (sample is not None and sample[0] <= FAILOVER_RESERVE_S
@@ -2878,7 +2887,7 @@ class SwitchingUpstream(Upstream):
         while not self.stop.wait(0.25):
             with self.lock:
                 live = self.response
-                if live is None or self.force.is_set() or self.reservoir.full:
+                if live is None or self.force.is_set():
                     continue
                 now = time.monotonic()
                 if not self.stalled(now):
