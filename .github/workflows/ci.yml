@@ -53,6 +53,8 @@ jobs:
               - '.github/workflows/**'
             zip:
               - 'tools/build_zip.sh'
+              - 'tools/build_zip.py'
+              - 'docs/FAILOVER.md'
               - '.github/workflows/release.yml'
               - 'reservoarr.py'
               - 'plugin/plugin.py'
@@ -141,10 +143,10 @@ jobs:
           SHA1=$(./tools/build_zip.sh)
           rm -rf stage reservoarr-${VERSION}.zip
           # Bump source-file mtimes so a recipe that forgot to pin them would diverge.
-          find reservoarr.py plugin LICENSE README.md -type f -exec touch {} +
+          find reservoarr.py plugin LICENSE docs/FAILOVER.md -type f -exec touch {} +
           # And change their modes, as a checkout made under umask 002 has
           # them: zip stores the mode, so the recipe must set it.
-          find reservoarr.py plugin LICENSE README.md -type f -exec chmod g+w {} +
+          find reservoarr.py plugin LICENSE docs/FAILOVER.md -type f -exec chmod g+w {} +
           SHA2=$(umask 077 && ./tools/build_zip.sh)
           if [ "$SHA1" != "$SHA2" ]; then
             echo "::error::zip recipe is not reproducible: sha1=$SHA1 sha2=$SHA2"

@@ -145,6 +145,10 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
             size = (tmp_path / "1").stat().st_size
             published = (size + (chunk - 1 if modern else 0)) // chunk
             selected = 2
+            if modern and not stop_during_open:
+                # The new bridge arrives within five seconds, after the
+                # ordinary three-second API deadline has passed.
+                time.sleep(3.25)
             start(2)
             self.reply(stream_id=2)
 

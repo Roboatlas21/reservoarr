@@ -185,10 +185,15 @@ def test_low_reserve_uses_silence_and_media_time(resv, stream):
     up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
     up.opened = 10
     up.last_arrival = 20
-    up.cushion = 2
+    up.cushion = (2, 0)
     assert not up.stalled(30.52)
     assert up.stalled(32)
-    up.cushion = 13
+    up.reservoir.put(bytes(188))
+    assert not up.stalled(32)  # More media arrived while the output was blocked.
+    assert up.stalled(45)  # The hard timeout still applies.
+    up.cushion = (2, 188)
+    assert up.stalled(32)
+    up.cushion = (13, 188)
     assert not up.stalled(32)
     assert up.stalled(45)
     up.opened = 50  # elapsed time on the old source cannot trigger the new one

@@ -2434,8 +2434,11 @@ class Stream:
             d, released_total = self.reservoir.take(timeout=0.5)
             if d is None:
                 break
+            # Record the input position before measuring. A blocked output can
+            # leave this estimate behind while the fetcher keeps filling the buffer.
+            received = self.reservoir.in_total
             level = pacer.measure(released_total)
-            self.upstream.cushion = level.cush
+            self.upstream.cushion = (level.cush, received)
             if d:
                 pacer.pace(len(d), level)
                 aligned, tail = align_to_188(tail, d)
@@ -2517,8 +2520,8 @@ class Dispatcharr:
             raise ValueError("invalid channel UUID")
         self.uuid = channel_data["uuid"]
 
-    def request(self, method, path, data=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+    def request(self, method, path, data=None, *, timeout=3):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             conn.request(method, path, json.dumps(data) if data is not None else None,
                          {"X-API-Key": self.key, "Content-Type": "application/json"})
@@ -2567,7 +2570,8 @@ class Dispatcharr:
         return order, eligible
 
     def switch(self, target):
-        self.request("POST", f"/proxy/ts/change_stream/{self.uuid}", {"stream_id": target})
+        # Dispatcharr can wait 15 seconds for the channel owner to confirm.
+        self.request("POST", f"/proxy/ts/change_stream/{self.uuid}", {"stream_id": target}, timeout=16)
 
     def save(self, order):
         self.request("PATCH", self.path, {"streams": order})
@@ -2824,7 +2828,9 @@ class SwitchingUpstream(Upstream):
 
     def stalled(self, now):
         gap = now - max(self.last_arrival or self.opened, self.opened)
-        low = self.cushion is not None and self.cushion <= FAILOVER_RESERVE_S
+        sample = self.cushion
+        low = (sample is not None and sample[0] <= FAILOVER_RESERVE_S
+               and sample[1] == self.reservoir.in_total)
         return ((self.probe is not None and now - self.opened >= FAILOVER_OPEN_S)
                 or gap >= STALL_S or (gap >= FAILOVER_MIN_S and low))
 
