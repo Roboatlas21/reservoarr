@@ -3,8 +3,8 @@
 Installs `reservoarr.py` into /data/reservoarr/ on first load (and on upgrades),
 then exposes a "Generate Stream Profile" action that creates a StreamProfile
 row pointing at it. The script itself is stdlib-only Python and reads tuning
-from environment variables; this plugin intentionally does NOT expose those
-as plugin fields. Container environment variables do not reach the script
+from environment variables. Automatic failover is a separate opt-in profile
+setting. Container environment variables do not reach the script
 (Dispatcharr starts its workers through `su -`); they go in a stream profile
 with command `/usr/bin/env`.
 See https://github.com/brko7/reservoarr/blob/main/docs/TUNABLES.md.
@@ -22,6 +22,8 @@ import logging
 import os
 import re
 import secrets
+import shlex
+import stat
 from pathlib import Path
 
 from core.models import StreamProfile
@@ -76,6 +78,16 @@ class Plugin:
                 "default": False,
                 "description": "Make this the instance-wide default after creation. "
                                "Leave off to set it manually per-channel.",
+            },
+            {
+                "id": "automatic_failover",
+                "label": "Automatic stream failover (experimental)",
+                "type": "boolean",
+                "default": False,
+                "description": "Keep the buffer on a switch and move failed streams to the end "
+                               "of this channel's saved order once a backup supplies video. "
+                               "Requires a private Dispatcharr admin API key file at "
+                               "/data/reservoarr/dispatcharr.key. See docs/FAILOVER.md.",
             },
             {
                 "id": "next_steps",
@@ -282,6 +294,19 @@ class Plugin:
             "is_active": True,
             "locked": False,
         }
+        if self.settings.get("automatic_failover") is True:
+            key = Path(self.dst_dir) / "dispatcharr.key"
+            try:
+                mode = key.stat().st_mode
+                usable = stat.S_ISREG(mode) and not mode & 0o077 and os.access(key, os.R_OK) and key.stat().st_size
+            except OSError:
+                usable = False
+            if not usable:
+                return {"status": "error",
+                        "message": f"Automatic failover needs a readable, private API key file at {key} (mode 600)."}
+            defaults["command"] = "/usr/bin/env"
+            defaults["parameters"] = ("RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} "
+                                      + shlex.quote(self.dst_script) + " {streamUrl} {userAgent}")
         if existing:
             if existing.locked:
                 return {"status": "error",

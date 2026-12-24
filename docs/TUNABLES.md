@@ -21,6 +21,8 @@ Put them in the stream profile, in front of the script, with `/usr/bin/env`:
 
 ## Variables
 
+For opt-in Dispatcharr backup selection, see [automatic failover](FAILOVER.md). It uses the existing stall watchdog and adds a low-reserve threshold when enabled.
+
 A numeric value that does not parse, is out of the range below or is not finite (`nan`; `inf` only where a row says so) is logged at startup and the default used (6.12.0). Before, `RESV_TARGET_S=30s` stopped every tune at import. Unless a row says otherwise, the range is 0 and up; negative values are never valid. An empty value is the default.
 
 | Env var | Default | What it does |

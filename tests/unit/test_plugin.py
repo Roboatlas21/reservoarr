@@ -356,6 +356,24 @@ def test_stamp_that_is_not_text(box, script_exists):
 
 # ---- the actions ----------------------------------------------------------
 
+def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
+    plugin = box.load()
+    with pytest.raises(RuntimeError, match="private API key file"):
+        run(plugin, "generate_profile", automatic_failover=True)
+    assert not box.profiles
+    key = box.dir / "dispatcharr.key"
+    key.write_text("test-value")
+    key.chmod(0o600)
+    assert run(plugin, "generate_profile", automatic_failover=True)["status"] == "ok"
+    profile = box.profiles[0]
+    assert profile.command == "/usr/bin/env"
+    assert "test-value" not in profile.parameters
+    assert "RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId}" in profile.parameters
+    assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
+    assert profile.command == str(box.script)
+    assert profile.parameters == "{streamUrl} {userAgent}"
+
+
 def test_generate_and_reinstall_when_all_is_well(box):
     plugin = box.load()
     result = run(plugin, "generate_profile")

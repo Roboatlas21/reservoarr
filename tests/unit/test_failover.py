@@ -1,0 +1,198 @@
+"""Opt-in failover policy. No credentials, provider or Dispatcharr needed."""
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+
+@pytest.fixture
+def case(resv):
+    api = Mock()
+    state = {"started_at": 10, "buffer_index": 0, "stream_id": 1, "client_count": 1, "state": "active"}
+    api.status.return_value = state
+    api.sources.return_value = ([1, 2, 3], {1: "a", 2: "b", 3: "c"})
+    rotation = resv.Rotation(api, state)
+    stop = threading.Event()
+    stop.wait = Mock(return_value=False)
+    upstream = SimpleNamespace(url="a", ua="agent", stop=stop)
+
+    def switch(target):
+        assert rotation.expected == target
+        state["stream_id"] = target
+        rotation.replacement = target, f"resolved-{target}", "selected-agent"
+        rotation.attached.set()
+
+    api.switch.side_effect = switch
+    return rotation, upstream, api, state
+
+
+@pytest.mark.parametrize(("tried", "expected"), [(1, [2, 3, 1]), (2, [3, 1, 2])])
+def test_only_confirmed_backup_changes_priority(case, tried, expected):
+    rotation, upstream, api, state = case
+    for _ in range(tried):
+        assert rotation.advance(upstream)
+        assert upstream.url == f"resolved-{state['stream_id']}"
+        assert upstream.ua == "selected-agent"
+        api.save.assert_not_called()
+    rotation.confirmed()
+    rotation.confirmed()
+    api.save.assert_called_once_with(expected)
+    assert rotation.failed == []
+
+
+def test_exhausted_candidates_do_not_persist_a_failure(case):
+    rotation, upstream, api, _ = case
+    assert rotation.advance(upstream)
+    assert rotation.advance(upstream)
+    assert not rotation.advance(upstream)
+    assert not rotation.failed
+    rotation.confirmed()
+    api.save.assert_not_called()
+    assert not upstream.stop.is_set()
+
+
+@pytest.mark.parametrize("eligible", [{1: "a"}, {1: "a", 2: "a"}, {}])
+def test_no_distinct_candidate_retries_same_source(case, eligible):
+    rotation, upstream, api, _ = case
+    api.sources.return_value = ([1, 2], eligible)
+    assert not rotation.advance(upstream)
+    assert upstream.url == "a"
+    api.switch.assert_not_called()
+    api.save.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [404, 502])
+def test_busy_profile_is_skipped_without_demotion(case, resv, code):
+    rotation, upstream, api, _ = case
+    switch = api.switch.side_effect
+
+    def reject_b(target):
+        if target == 2:
+            raise resv.ApiFailure(code)
+        switch(target)
+
+    api.switch.side_effect = reject_b
+    assert rotation.advance(upstream)
+    assert upstream.url == "resolved-3"
+    rotation.confirmed()
+    api.save.assert_called_once_with([2, 3, 1])
+
+
+@pytest.mark.parametrize("change", ["edit", "new_tune", "manual", "detached"])
+def test_stale_confirmation_cannot_mutate_channel(case, change):
+    rotation, upstream, api, state = case
+    assert rotation.advance(upstream)
+    if change == "edit":
+        api.sources.return_value = ([1, 3, 2, 4], {})
+    elif change == "new_tune":
+        state["started_at"] += 1
+    elif change == "manual":
+        state["stream_id"] = 3
+    else:
+        rotation.detached.set()
+    rotation.confirmed()
+    api.save.assert_not_called()
+
+
+def test_manual_source_change_is_not_a_failure(case):
+    rotation, upstream, api, _ = case
+    rotation.external = True
+    rotation.replacement = 3, "manual", "agent"
+    rotation.attached.set()
+    assert rotation.advance(upstream)
+    assert upstream.url == "manual"
+    rotation.confirmed()
+    api.switch.assert_not_called()
+    api.save.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [{"client_count": 0}, {"state": "stopping"}, {"started_at": 11}, {"stream_id": 2}])
+def test_shutdown_or_changed_owner_cancels_switch(case, change):
+    rotation, upstream, api, state = case
+    state.update(change)
+    assert not rotation.advance(upstream)
+    assert upstream.stop.is_set()
+    api.switch.assert_not_called()
+
+
+def test_lost_switch_reply_never_reopens_old_url(case):
+    rotation, upstream, api, _ = case
+    api.switch.side_effect = TimeoutError
+    assert not rotation.advance(upstream)
+    assert upstream.stop.is_set()
+    api.save.assert_not_called()
+
+
+def test_stop_during_single_source_retry(case):
+    rotation, upstream, api, state = case
+    api.sources.return_value = ([1], {1: "a"})
+    state["client_count"] = 0
+    assert not rotation.advance(upstream)
+    assert upstream.stop.is_set()
+    api.switch.assert_not_called()
+
+
+def test_keep_playing_when_order_write_fails(case):
+    rotation, upstream, api, _ = case
+    assert rotation.advance(upstream)
+    api.save.side_effect = TimeoutError
+    rotation.confirmed()
+    assert not upstream.stop.is_set() and not rotation.failed
+
+
+def test_no_double_replay_across_two_switches(resv):
+    tail = resv.OutputTail()
+    chunk = b"x" * (188 * 1361)
+    suffix = b"y" * 188
+    tail.record(chunk + suffix)
+    assert tail.rewind({"buffer_index": 6}, 5) == suffix
+    tail.record(suffix + chunk[188:])
+    assert tail.rewind({"buffer_index": 7}, 5) == b""
+
+
+@pytest.mark.parametrize("state", [
+    {"buffer_index": 4}, {"buffer_index": 6},
+    {"buffer_index": 5, "buffer_stats": {"recent_chunk_sizes": [188]}},
+])
+def test_reject_unknown_chunk_boundaries(resv, state):
+    tail = resv.OutputTail()
+    tail.record(bytes(188))
+    with pytest.raises(ValueError):
+        tail.rewind(state, 5)
+
+
+def test_reject_shared_key_file(resv, tmp_path, monkeypatch):
+    key = tmp_path / "dispatcharr.key"
+    key.write_text("lab")
+    key.chmod(0o644)
+    monkeypatch.setenv("RESV_API_KEY_FILE", str(key))
+    with pytest.raises(PermissionError):
+        resv.Dispatcharr("1")
+
+
+def test_unusable_replacement_never_enters_reservoir(resv, stream):
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    up.probe = resv.TsParser()
+    up.rotation = Mock()
+    up.pending = bytearray()
+    up.pass_on((b"\x47\x1f\xff\x10" + b"\xff" * 184) * 500)
+    assert stream.reservoir.in_total == 0
+    up.rotation.confirmed.assert_not_called()
+
+
+def test_low_reserve_uses_silence_and_media_time(resv, stream):
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    up.opened = 10
+    up.last_arrival = 20
+    up.cushion = 2
+    assert not up.stalled(30.52)
+    assert up.stalled(32)
+    up.cushion = 13
+    assert not up.stalled(32)
+    assert up.stalled(45)
+    up.opened = 50  # elapsed time on the old source cannot trigger the new one
+    assert not up.stalled(51)
+    up.probe = resv.TsParser()
+    up.last_arrival = 57
+    assert up.stalled(58)  # bytes without a usable video start

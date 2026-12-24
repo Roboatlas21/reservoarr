@@ -40,6 +40,8 @@ If you didn't set it as default in step 3, assign it per-channel: Channels → E
 
 That's it. Now [tune a channel](#first-channel-tune) to confirm it's working.
 
+**Experimental automatic failover** is available on this branch. It keeps the reservoir alive during a Dispatcharr stream change, opens one upstream at a time and moves failed sources to the end of the channel's saved list after a replacement supplies video. It is off by default. Read [setup and limitations](docs/FAILOVER.md) before enabling it.
+
 > Tuning (cushion size, watchdog thresholds, log directory, audio language, etc.) uses `RESV_*` variables, but **not as container environment variables** — Dispatcharr starts its workers through `su -`, which clears them, so a variable set on the container (Docker, Unraid) is ignored. Put them in a stream profile: command `/usr/bin/env`, parameters `RESV_X=value /data/reservoarr/reservoarr.py {streamUrl} {userAgent}`. Create a separate profile for it; **Generate Stream Profile** resets the one it made. Defaults fit most providers, so override only with evidence. Full steps and the variable list: [docs/TUNABLES.md](docs/TUNABLES.md#where-settings-go).
 
 ### Option 2 — Vendored copy + manual Stream Profile

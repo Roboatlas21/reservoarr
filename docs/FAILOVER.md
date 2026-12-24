@@ -1,0 +1,57 @@
+# Automatic failover for Dispatcharr
+
+This experimental input profile keeps a reservoir across stream changes on the same live channel. It is off by default. Enabling it allows the worker to **change that channel's saved stream order** through Dispatcharr's admin API. No plugin database, cooldown or failure history is used.
+
+## Setup
+
+Use a Linux Dispatcharr installation with a local API, the `{channelId}` input placeholder, and raw MPEG-TS streams. Try a separate test profile first. Every candidate must be usable by the same input profile. Prefer feeds carrying the same program, codecs and audio layout.
+
+1. Install this branch's script and plugin together. This development branch keeps the upstream version number. If a script of the same version is already installed, use **Reinstall script** with the package built from this branch.
+2. Store a dedicated Dispatcharr administrator API key as a single line in `/data/reservoarr/dispatcharr.key`. Make the file readable only by the runtime user (mode 600). The worker sends it to the local Dispatcharr HTTP port through the X-API-Key header. Keep it out of profile parameters and logs.
+3. Choose a new profile name, enable **Automatic stream failover (experimental)** and generate the profile. Assign it to the test channel. The standard profile keeps its existing behavior when the switch is off. Generating a profile replaces any previous parameters on a profile of the same name.
+4. Check that the channel has ordered, non-stale provider streams. Configure credentials and concurrent connection limits in Dispatcharr. Multiple logins can be used for different channels. The worker never opens a second feed in the background.
+
+For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example retains a 30-second target, a 12-second dry exit, AAC and audio gap filling.
+
+```text
+RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 /data/reservoarr/reservoarr.py {streamUrl} {userAgent}
+```
+
+| Profile option | Default | Meaning |
+| --- | --- | --- |
+| `RESV_FAILOVER` | 0 | Set to 1 to use this mode |
+| `RESV_CHANNEL_ID` | unset | Dispatcharr's numeric channel placeholder |
+| `RESV_API_PORT` | 5656 | HTTP port on 127.0.0.1 inside the same container |
+| `RESV_API_KEY_FILE` | /data/reservoarr/dispatcharr.key | Private file containing the key |
+| `RESV_FAILOVER_MIN_S` | 12 | Minimum silence before a low-reserve switch |
+| `RESV_FAILOVER_RESERVE_S` | 10 | Act early when the estimated cushion falls to this many seconds or less |
+| `RESV_FAILOVER_OPEN_S` | 8 | HTTP opening timeout and a separate deadline for a usable replacement video start |
+| `RESV_STALL_S` | 25 | Hard silence threshold even with ample reserve. Zero disables the stall watchdog |
+
+If the initial local API lookup fails, the worker ends without opening an untracked feed. Check access, profile placeholders and the log. To revert, select the ordinary input profile. Any stream order already saved stays in Dispatcharr and can be edited there.
+
+## What happens on failure
+
+The input command attaches to a single worker for that channel through a local Unix socket. Only the worker fetches media. It owns the reservoir and FFmpeg process. When a feed closes or a read fails, it releases the old response before asking Dispatcharr for an alternative. A silent feed can also trigger a switch when the watchdog conditions above are met. Filling the reservoir to its memory limit is intentional backpressure.
+
+The worker reads the ordered list through the channels API and requests a switch by stream ID through `/proxy/ts/change_stream/{uuid}`. Dispatcharr resolves credentials, checks profile capacity and replaces the input command. The worker checks the new command against the active channel, session, URL and stream ID. It resends only the output that had not reached a complete published chunk. This includes bytes that were still in a pipe. A fresh tune must never inherit that tail.
+
+A backup must supply a video random-access point recognized by the TS parser and at least 0.4 seconds of moving PCR. Until then its first bytes are held back, up to 8 MiB. This is a transport-level check. It cannot prove the player can decode the feed or that it carries the intended program.
+
+| Initial order | Event | Saved order |
+| --- | --- | --- |
+| A, B, C | A fails, B supplies video | B, C, A |
+| A, B, C | A fails, B supplies no usable video, C works | C, A, B |
+| A, B, C | A fails, B has no capacity, C works | B, C, A |
+| A, B, C | No replacement works, or a manual switch occurs | Unchanged |
+| A only | Feed fails | Retry A |
+
+A previously failed source remains available at the back of the list. The worker checks for edits before writing. It never promotes a source on a timer. Dispatcharr's own retry and shutdown behavior still applies when the reservoir runs out.
+
+## Limits and validation
+
+- One fetcher closes before reopening and leaves a brief gap on switches. A remote provider may still count a closed session for longer. A second viewer using a separate active channel consumes its own allocation.
+- The tested API publishes fixed 255,868-byte chunks. The worker rejects incompatible reported sizes and impossible tail offsets. Deployments with different chunk boundaries or missing status fields need separate verification.
+- The API has no atomic operation combining switch, session check and reorder. A stop or edit that races a request already in flight can still win or be overwritten. In an isolated simultaneous stop/switch test, Dispatcharr briefly reinitialized a stopped channel and its slot count went negative. The worker checks the active source and viewer count before requesting a switch. It never edits Dispatcharr's Redis accounting.
+- A buffer target is not guaranteed available playback. A long outage, short initial burst, different encoding, program delay or missing keyframe can still cause a pause or a visible transition. The worker writes diagnostics to the log file. Its FFmpeg stderr is separate from the short-lived input command.
+- Run `pytest tests/unit/test_failover.py tests/unit/test_plugin.py` for policy tests. After building the synthetic fixtures, run `pytest tests/e2e/test_failover.py` for process replacement with a local API double. Isolated testing also used a real Dispatcharr instance with synthetic H.264/AAC streams. It did not involve a live subscription, Jellyfin or TiviMate.

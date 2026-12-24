@@ -43,19 +43,25 @@ ask the Upstream to reconnect. An outage that outlasts the reservoir ends the
 process, once per URL per half hour, so Dispatcharr acts on it. Settings are module constants read from
 the environment at import.
 """
+import errno
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
 import queue
 import re
+import select
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
@@ -180,6 +186,10 @@ CC_ERR_PER_WIN = env_num("RESV_CC_ERR_PER_WIN", 3, int, low=1)        # CC error
 SYNC_ERR_PER_WIN = env_num("RESV_SYNC_ERR_PER_WIN", 2, int, low=1)    # sync losses per stats window = flagged
 TS_SUSTAIN_WINS = env_num("RESV_TS_SUSTAIN_WINS", 2, int, low=1)      # consecutive flagged windows before acting
 STALL_S = env_num("RESV_STALL_S", 25.0)                               # no-ingest watchdog (#4); >CDN burst-gap, <urlopen 30s; 0=off
+FAILOVER = os.getenv("RESV_FAILOVER") == "1"
+FAILOVER_MIN_S = env_num("RESV_FAILOVER_MIN_S", 12.0, above=True)
+FAILOVER_RESERVE_S = env_num("RESV_FAILOVER_RESERVE_S", 10.0, above=True)
+FAILOVER_OPEN_S = env_num("RESV_FAILOVER_OPEN_S", 8.0, above=True)
 GIVEUP_TRIES = env_num("RESV_GIVEUP_TRIES", 0, int)                   # exit after N no-data upstream tries so Dispatcharr fails over; 0=retry forever
 DRY_EXIT_S = env_num("RESV_DRY_EXIT_S", 5.0)                          # reservoir empty and no byte for this long: exit so Dispatcharr acts; 0=off
 DRY_EXIT_EVERY_S = 1860.0                                             # at most one such exit per URL; over Dispatcharr's 1800s retry window
@@ -1438,6 +1448,9 @@ class Upstream:
     reservoir, and everything that asks it to reconnect: the corrupt-loop
     watcher on ffmpeg's stderr, the #5 detector and the stall watchdog (#4)."""
 
+    rotation = None
+    cushion = None
+
     def __init__(self, url, ua, reservoir, parser, stop):
         self.url = url
         self.ua = ua
@@ -1559,6 +1572,8 @@ class Upstream:
         tries_without_data = 0
         while not self.stop.is_set():
             flushed = False
+            if self.rotation and self.rotation.external and not self.rotation.advance(self):
+                break  # input command disappeared during retry backoff
             try:
                 if self.take_request():
                     self.reservoir.flush()
@@ -1569,7 +1584,7 @@ class Upstream:
                     flushed = True
                     log("flushed reservoir after corrupt-loop reconnect")
                 req = urllib.request.Request(self.url, headers={"User-Agent": self.ua})
-                r = urllib.request.urlopen(req, timeout=30)
+                r = self.open_source(req) if self.rotation else urllib.request.urlopen(req, timeout=30)
                 with self.lock:
                     self.response = r
                 self.replay.arm(allowed=not flushed)
@@ -1578,7 +1593,13 @@ class Upstream:
                 if not first:
                     self.reconnects += 1
                 first = False
-                self.drain(r)
+                try:
+                    self.drain(r)
+                finally:
+                    # Even if the aligner's last pass raised, close before
+                    # handing the channel back to Dispatcharr.
+                    if self.rotation:
+                        r.close()
             except Exception as e:
                 log(f"upstream error {type(e).__name__}: {e}; retry in {self.retry_wait()}s")
             if self.stop.is_set():
@@ -1586,6 +1607,14 @@ class Upstream:
             held = b"" if self.flush_requested else self.replay.release_held()
             if held:
                 self.ingest(held)
+            if self.rotation and not self.flush_requested:
+                # drain() closed the old response, including on a forced stall.
+                # No replacement is ever opened by a watchdog or API thread.
+                if self.rotation.advance(self):
+                    tries_without_data = 0
+                    continue
+                if self.stop.is_set():
+                    break
             if self.arrived_total == 0:
                 tries_without_data += 1
                 if GIVEUP_TRIES and tries_without_data >= GIVEUP_TRIES:
@@ -2391,6 +2420,7 @@ class Stream:
             if d is None:
                 break
             level = pacer.measure(released_total)
+            self.upstream.cushion = level.cush
             if d:
                 pacer.pace(len(d), level)
                 aligned, tail = align_to_188(tail, d)
@@ -2453,6 +2483,405 @@ class Stream:
                     f"RESV_TS_RECONNECT=0 (log-only)", stderr=False)
 
 
+class Dispatcharr:
+    """Only local API calls. No redirects, proxy settings, URLs or keys in logs."""
+
+    def __init__(self, channel):
+        self.path = f"/api/channels/channels/{channel}/"
+        self.port = int(os.getenv("RESV_API_PORT", "5656"))
+        key_file = os.getenv("RESV_API_KEY_FILE", "/data/reservoarr/dispatcharr.key")
+        with open(key_file, encoding="utf8") as file:
+            meta = os.fstat(file.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_mode & 0o077:
+                raise PermissionError("API key file must be private")
+            self.key = file.read(4096).strip()
+        if not self.key or not self.key.isascii() or any(c.isspace() for c in self.key):
+            raise ValueError("invalid API key file")
+        channel_data = self.request("GET", self.path)
+        if not re.fullmatch("[0-9a-fA-F-]{36}", channel_data["uuid"]):
+            raise ValueError("invalid channel UUID")
+        self.uuid = channel_data["uuid"]
+
+    def request(self, method, path, data=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            conn.request(method, path, json.dumps(data) if data is not None else None,
+                         {"X-API-Key": self.key, "Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ApiFailure(response.status)
+            return json.loads(response.read(4 * 1024 * 1024))
+        finally:
+            conn.close()
+
+    def status(self):
+        return self.request("GET", f"/proxy/ts/status/{self.uuid}")
+
+    def sources(self):
+        data = self.request("GET", self.path + "?include_streams=true")
+        entries = data["streams"]
+        order = [s["id"] for s in entries]
+        if data["uuid"] != self.uuid or len(set(order)) != len(order) or not all(type(i) is int for i in order):
+            raise ValueError("invalid stream list")
+        eligible = {s["id"]: s["url"] for s in entries if not s.get("is_stale") and s.get("m3u_account")
+                    and str(s.get("url", "")).startswith(("http://", "https://"))}
+        return order, eligible
+
+    def switch(self, target):
+        self.request("POST", f"/proxy/ts/change_stream/{self.uuid}", {"stream_id": target})
+
+    def save(self, order):
+        self.request("PATCH", self.path, {"streams": order})
+
+
+class ApiFailure(Exception):
+    pass
+
+
+class Rotation:
+    """One failed chain at a time. Only the fetcher writes the saved order."""
+
+    def __init__(self, api, initial):
+        self.api = api
+        self.started = initial["started_at"]
+        self.current = initial["stream_id"]
+        self.origin = initial["buffer_index"]
+        self.order = []
+        self.failed = []
+        self.expected = self.replacement = None
+        self.external = False
+        self.attached = threading.Event()
+        self.detached = threading.Event()
+
+    def matches(self, state, source):
+        return (state.get("started_at") == self.started and state.get("stream_id") == source
+                and state.get("state") not in ("stopped", "stopping", "error", "offline"))
+
+    def advance(self, upstream):
+        """After EOF, read failure or stall. A rejected candidate never counts as failed."""
+        try:
+            return self._advance(upstream)
+        except Exception as exc:
+            log(f"failover: API unavailable ({type(exc).__name__})")
+            # A lost POST reply may have committed. Never blindly open the old URL.
+            self.failed.clear()
+            if self.expected is not None or self.detached.is_set():
+                upstream.stop.set()
+            return False
+        finally:
+            self.expected = None
+
+    def _advance(self, upstream):
+        if self.external:
+            # Dispatcharr initiated a manual switch. Never mark that as
+            # a failure or issue a competing change_stream request.
+            self.failed.clear()
+            return self._resume(upstream)
+        order, eligible = self.api.sources()
+        if self.failed and order != self.order:
+            self.failed.clear()  # operator edits win
+            self._check_active(upstream)
+            return False
+        self.order = order
+        if self.current not in order:
+            self.failed.clear()
+            upstream.stop.set()
+            return False
+        self.failed.append(self.current)
+        seen = {eligible.get(i) for i in self.failed}
+        for target in order:
+            if target not in eligible or eligible[target] in seen or target in self.failed:
+                continue
+            if not self._check_active(upstream):
+                return False
+            self.attached.clear()
+            self.replacement = None
+            self.expected = target
+            try:
+                self.api.switch(target)
+            except ApiFailure as exc:
+                if exc.args[0] not in (404, 502) or self.detached.is_set():
+                    raise
+                if not self.matches(self.api.status(), self.current):
+                    upstream.stop.set()
+                    return False
+                self.expected = None
+                continue  # unavailable profile, no slot, or rejected switch
+            return self._resume(upstream)
+        self.failed.clear()  # no backup or all failed, keep the saved order
+        self._check_active(upstream)
+        return False
+
+    def _check_active(self, upstream):
+        state = self.api.status()
+        if (upstream.stop.is_set() or self.detached.is_set() or not state.get("client_count")
+                or not self.matches(state, self.current)):
+            upstream.stop.set()
+            return False
+        return True
+
+    def _resume(self, upstream):
+        if not self.attached.wait(5) or not self.replacement or upstream.stop.is_set():
+            upstream.stop.set()
+            return False
+        self.current, upstream.url, upstream.ua = self.replacement
+        self.external = False
+        log(f"failover: selected stream {self.current}, retaining buffered media")
+        # Allow a just-closed TCP connection to drain. The provider can
+        # still reject the next open, in which case retries remain serial.
+        upstream.stop.wait(0.35)
+        return True
+
+    def confirmed(self):
+        """Called only after a backup supplied a usable video start and moving PCR."""
+        failed, self.failed = self.failed, []
+        if not failed:
+            return
+        try:
+            order, _ = self.api.sources()
+            if order != self.order or self.current not in order:
+                log("failover: channel edited during switch, leaving priorities alone")
+                return
+            if not self.matches(self.api.status(), self.current) or self.detached.is_set():
+                return
+            new = [s for s in order if s not in failed] + failed
+            if new != order:
+                self.api.save(new)
+                log(f"failover: moved failed streams {failed} behind healthy alternatives")
+        except Exception as exc:
+            log(f"failover: priority update failed ({type(exc).__name__}), keeping playback")
+
+
+class SwitchingUpstream(Upstream):
+    """The only media reader. Keep unverified replacement bytes out of the reservoir."""
+
+    probe = None
+
+    def open_source(self, request):
+        if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
+            raise ConnectionAbortedError("input command disconnected")
+        # If every candidate failed, keep validating the last one on retry.
+        self.probe = TsParser() if self.rotation.failed or self.probe is not None else None
+        self.pending = bytearray()
+        try:
+            response = urllib.request.urlopen(request, timeout=FAILOVER_OPEN_S)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise
+        # The short connect deadline must not turn normal CDN burst gaps into EOF.
+        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.settimeout(30)
+        self.opened = time.monotonic()
+        return response
+
+    def pass_on(self, data):
+        if not data:
+            return
+        if self.probe is not None:
+            self.pending.extend(data)
+            self.probe.feed(data)
+            if self.probe.first_rap is None or self.probe.cum_pcr < 0.4:
+                if len(self.pending) >= 8 * 1024 * 1024:
+                    raise ValueError("backup has no usable video start")
+                return
+            data, self.pending, self.probe = bytes(self.pending), bytearray(), None
+            super().pass_on(data)
+            self.rotation.confirmed()
+        else:
+            super().pass_on(data)
+
+    def stalled(self, now):
+        gap = now - max(self.last_arrival or self.opened, self.opened)
+        low = self.cushion is not None and self.cushion <= FAILOVER_RESERVE_S
+        return ((self.probe is not None and now - self.opened >= FAILOVER_OPEN_S)
+                or gap >= STALL_S or (gap >= FAILOVER_MIN_S and low))
+
+    def stall_watchdog(self):
+        while not self.stop.wait(0.25):
+            with self.lock:
+                live = self.response
+                if live is None or self.force.is_set() or self.reservoir.full:
+                    continue
+                now = time.monotonic()
+                if not self.stalled(now):
+                    continue
+                self.force.set()
+            log("failover: upstream stalled or failed video validation, keeping reserve")
+            abort_read(live)
+
+
+class OutputTail:
+    """Resend the bytes Dispatcharr discarded on replacing its input command."""
+
+    def __init__(self):
+        self.sent = 0
+        self.cache = bytearray()
+
+    def record(self, data):
+        self.sent += len(data)
+        self.cache.extend(data)
+        if len(self.cache) > 2**21:
+            del self.cache[:-2**20]
+
+    def rewind(self, state, origin):
+        # Dispatcharr publishes whole TS chunks. Its optional recent-chunk
+        # samples are absent on builds with a binary Redis decoding error.
+        size = 188 * 1361
+        sizes = state.get("buffer_stats", {}).get("recent_chunk_sizes", [])
+        if sizes and set(sizes) != {size}:
+            raise ValueError("unsupported Dispatcharr chunk size")
+        count = state["buffer_index"] - origin
+        missing = self.sent - count * size
+        if count < 0 or not 0 <= missing <= len(self.cache) or missing % 188:
+            raise ValueError("unconfirmed output offset")
+        tail = self.cache[-missing:] if missing else b""
+        self.sent -= missing
+        self.cache.clear()
+        return tail
+
+
+def check_peer(link):
+    # Abstract Unix sockets have no file permissions. Check both endpoints.
+    _, uid, _ = struct.unpack("3i", link.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.geteuid():
+        raise PermissionError("unexpected local peer")
+
+
+def accept_bridge(listener):
+    link, _ = listener.accept()
+    try:
+        check_peer(link)
+        link.settimeout(2)
+        url, ua = json.loads(link.recv(65536))
+        return link, url, ua
+    except Exception:
+        link.close()
+        raise
+
+
+def relay_bridges(listener, link, reader, stream, rotation):
+    """Preserve the writer across source changes in this tune only."""
+    pending = bytearray()
+    history = OutputTail()
+    try:
+        while not stream.stop.is_set():
+            if link is None:
+                rotation.detached.set()
+                if rotation.expected is None:
+                    # Release immediately on stop, including while the pipe
+                    # is idle. A manual replacement can reuse this session.
+                    rotation.attached.clear()
+                    rotation.replacement = None
+                    rotation.external = True
+                    with stream.upstream.lock:
+                        stream.upstream.force.set()
+                        live = stream.upstream.response
+                    abort_read(live)
+                    if not select.select([listener], [], [], 1.5)[0]:
+                        break
+                link, url, ua = accept_bridge(listener)
+                state = rotation.api.status()
+                target = rotation.expected or state.get("stream_id")
+                if not target or not rotation.matches(state, target) or state["url"] != url:
+                    raise ValueError("unexpected source or new session")
+                tail = history.rewind(state, rotation.origin)
+                pending[:0] = tail
+                log(f"failover: bridge replaced, replaying {len(tail)} unpublished bytes")
+                rotation.replacement = target, url, ua
+                rotation.detached.clear()
+                rotation.attached.set()
+            ready = select.select([link, reader], [], [], 0 if len(pending) >= 188 else 0.25)[0]
+            if link in ready:
+                link.close()
+                link = None
+                continue
+            if reader in ready:
+                piece = os.read(reader, 188 * 64)
+                if not piece:
+                    break
+                pending.extend(piece)
+            while len(pending) >= 188:
+                packet = pending[:min(188 * 16, len(pending) // 188 * 188)]
+                try:
+                    link.sendall(packet)
+                except (BrokenPipeError, ConnectionResetError):
+                    link.close()
+                    link = None
+                    break
+                history.record(packet)
+                del pending[:len(packet)]
+    except Exception as exc:
+        log(f"failover: stopped unsafe handoff ({type(exc).__name__})")
+    finally:
+        stream.shutdown()
+        rotation.attached.set()
+        abort_read(stream.upstream.response)
+        if link is not None:
+            link.close()
+        os.close(reader)
+
+
+def serve_channel(listener, channel):
+    listener.settimeout(5)
+    link, url, ua = accept_bridge(listener)
+    api = Dispatcharr(channel)
+    initial = api.status()
+    if not initial.get("stream_id") or initial.get("url") != url or float(initial["started_at"]) <= 0:
+        raise ValueError("cannot identify Dispatcharr session")
+    rotation = Rotation(api, initial)
+    stream = Stream(url, ua)
+    stream.upstream = SwitchingUpstream(url, ua, stream.reservoir, stream.parser, stream.stop)
+    stream.upstream.rotation = rotation
+    reader, writer = os.pipe()
+    os.dup2(writer, 1)
+    os.close(writer)
+    log(f"failover: worker {os.getpid()} serving channel {channel}")
+    threading.Thread(target=relay_bridges, args=(listener, link, reader, stream, rotation), daemon=True).start()
+    try:
+        stream.run()
+    finally:
+        stream.shutdown()
+        abort_read(stream.upstream.response)
+
+
+def run_dispatcharr_input():
+    """Linux only. Atomic bind elects one independent worker per channel."""
+    channel = os.getenv("RESV_CHANNEL_ID", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", channel) or not hasattr(socket, "SO_PEERCRED"):
+        log("failover requires Linux and RESV_CHANNEL_ID={channelId}")
+        return
+    fd = os.environ.pop("_RESV_LISTENER", None)
+    if fd is not None:
+        with socket.socket(fileno=int(fd)) as listener:
+            try:
+                serve_channel(listener, channel)
+            except Exception as exc:
+                log(f"failover: worker error ({type(exc).__name__}), check local API access and key file")
+        return
+    address = f"\0reservoarr-{os.geteuid()}-{channel}"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        try:
+            listener.bind(address)
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+        else:
+            listener.listen(1)
+            # Keep no reference to Dispatcharr's pipes in the persistent worker.
+            fd = listener.fileno()
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), f"channel-{channel}"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             env=dict(os.environ, _RESV_LISTENER=str(fd)), pass_fds=(fd,), start_new_session=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
+        link.connect(address)
+        check_peer(link)
+        link.sendall(json.dumps([URL, UA]).encode())
+        while data := link.recv(65536):
+            write_all(sys.stdout.buffer, data)
+            sys.stdout.buffer.flush()
+
+
 def main():
     for warning in SETTING_WARNINGS:
         log(warning)
@@ -2462,7 +2891,10 @@ def main():
         log(f"RESV_FLOOR={FLOOR_REQUESTED!r} is not a decimal above 0 and at most 1 (e.g. 0.97); "
             f"releasing the stream at no less than realtime (1.0)")
     announce_audio_codec()
-    Stream(URL, UA).run()
+    if FAILOVER:
+        run_dispatcharr_input()
+    else:
+        Stream(URL, UA).run()
 
 
 if __name__ == "__main__":
