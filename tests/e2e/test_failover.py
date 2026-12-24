@@ -21,6 +21,36 @@ from .harness import RESERVOIR
 
 
 @pytest.mark.e2e
+def test_ffmpeg_follows_new_track_pids(tmp_path, synth_ts, resv):
+    """A persistent remux must carry both feeds even when their PIDs differ."""
+    feeds = []
+    for pid in (256, 512):
+        feeds.append(subprocess.check_output([
+            resv.FFMPEG_BIN, "-loglevel", "error", "-i", str(synth_ts), "-t", "5",
+            "-map", "0:v", "-map", "0:a", "-c", "copy", "-mpegts_start_pid", str(pid),
+            "-f", "mpegts", "pipe:1",
+        ]))
+    env = dict(os.environ, RESV_FAILOVER="1", RESV_AUDIO_CODEC="aac", RESV_AUDIO_FILL_GAPS="1")
+    cmd = [sys.executable, "-c",
+           "import runpy,subprocess,sys; subprocess.run(runpy.run_path(sys.argv[1])['FFMPEG_CMD'], check=True)",
+           str(RESERVOIR)]
+    output = tmp_path / "joined.ts"
+    output.write_bytes(subprocess.check_output(cmd, input=b"".join(feeds), env=env))
+    probe = subprocess.check_output([
+        os.getenv("FFPROBE_BIN", "ffprobe"), "-v", "error", "-count_packets",
+        "-show_entries", "stream=codec_type,nb_read_packets", "-of", "json", str(output),
+    ])
+    tracks = {s["codec_type"]: int(s["nb_read_packets"]) for s in json.loads(probe)["streams"]}
+    assert tracks["video"] == 250
+    # Count non-silent samples to distinguish actual audio from gap filling.
+    audio = subprocess.check_output([
+        resv.FFMPEG_BIN, "-loglevel", "error", "-i", str(output), "-vn", "-ac", "1",
+        "-ar", "48000", "-f", "s16le", "pipe:1",
+    ])
+    assert sum(abs(x) > 100 for x in memoryview(audio).cast("h")) > 350000
+
+
+@pytest.mark.e2e
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux local peer credentials")
 @pytest.mark.parametrize("modern", [False, True], ids=["legacy", "flush-on-switch"])
 @pytest.mark.parametrize("stop_during_open", [False, True])

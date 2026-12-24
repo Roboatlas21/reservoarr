@@ -106,10 +106,9 @@ class Plugin:
                 "label": "Tuning",
                 "type": "info",
                 "description": "This build uses a 30s target, 12s dry exit and stereo AAC with gap filling. "
-                               "To override (cushion target, watchdog thresholds, audio language, "
-                               "TS-corruption detector arming, etc.), create a separate stream "
-                               "profile with command /usr/bin/env and parameters "
-                               "'RESV_X=value /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}'. "
+                               "To tune a channel, copy the generated command and all parameters "
+                               "to a separate profile. Change only the values you need. For example, "
+                               "add RESV_AUDIO_LANG=fra before the script path. "
                                "Variables set on the Dispatcharr container are NOT seen by the "
                                "script. Generate Stream Profile resets any profile of its name, so don't "
                                "edit that one. Full reference at the GitHub link.",

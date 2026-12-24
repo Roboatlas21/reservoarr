@@ -95,12 +95,23 @@ def test_stale_confirmation_cannot_mutate_channel(case, change):
     api.save.assert_not_called()
 
 
-def test_manual_source_change_is_not_a_failure(case):
-    rotation, upstream, api, _ = case
-    rotation.external = True
-    rotation.replacement = 3, "manual", "agent"
-    rotation.attached.set()
+@pytest.mark.parametrize("when", ["before", "sources", "status"])
+def test_manual_source_change_is_not_a_failure(case, when):
+    rotation, upstream, api, state = case
+
+    def manual():
+        rotation.external = True
+        rotation.replacement = 3, "manual", "agent"
+        rotation.attached.set()
+        state["stream_id"] = 3
+        return state if when == "status" else api.sources.return_value
+
+    if when == "before":
+        manual()
+    else:
+        getattr(api, when).side_effect = manual
     assert rotation.advance(upstream)
+    assert not upstream.stop.is_set()
     assert upstream.url == "manual"
     rotation.confirmed()
     api.switch.assert_not_called()

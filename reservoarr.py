@@ -288,6 +288,8 @@ FFMPEG_CMD = [
     FFMPEG_BIN, "-hide_banner", "-loglevel", "+level+info" if STREAM_INFO else "warning",
     *(["-stats"] if FFMPEG_STATS else ["-nostats"] if STREAM_INFO else []),   # at info the progress line is on by default
     "-analyzeduration", "1000000", "-probesize", "500000",
+    # Keep the input mappings when a replacement changes elementary PIDs.
+    *(["-merge_pmt_versions", "1"] if FAILOVER else []),
     "-i", "pipe:0",
     "-map", "0:v", "-map", "0:a:0",
     "-c:v", "copy",
@@ -2639,6 +2641,7 @@ class Rotation:
         self.failed = []
         self.expected = self.replacement = None
         self.external = False
+        self.handoff_lock = threading.Lock()
         self.attached = threading.Event()
         self.detached = threading.Event()
 
@@ -2661,7 +2664,13 @@ class Rotation:
     def advance(self, upstream):
         """After EOF, read failure or stall. A rejected candidate never counts as failed."""
         try:
-            return self._advance(upstream)
+            if not self.external and self._advance(upstream):
+                return True
+            if self.external:
+                # A manual handoff can arrive during either API lookup.
+                self.failed.clear()
+                return self._resume(upstream)
+            return False
         except Exception as exc:
             log(f"failover: API unavailable ({type(exc).__name__})")
             # A lost POST reply may have committed. Never blindly open the old URL.
@@ -2673,12 +2682,9 @@ class Rotation:
             self.expected = None
 
     def _advance(self, upstream):
-        if self.external:
-            # Dispatcharr initiated a manual switch. Never mark that as
-            # a failure or issue a competing change_stream request.
-            self.failed.clear()
-            return self._resume(upstream)
         order, eligible = self.api.sources()
+        if self.external:
+            return False
         if self.failed and order != self.order:
             self.failed.clear()  # operator edits win
             self._check_active(upstream)
@@ -2695,9 +2701,12 @@ class Rotation:
                 continue
             if not self._check_active(upstream):
                 return False
-            self.attached.clear()
-            self.replacement = None
-            self.expected = target
+            with self.handoff_lock:
+                if self.external:
+                    return False
+                self.attached.clear()
+                self.replacement = None
+                self.expected = target
             try:
                 self.api.switch(target)
             except ApiFailure as exc:
@@ -2715,10 +2724,13 @@ class Rotation:
 
     def _check_active(self, upstream):
         state = self.api.status()
-        if (upstream.stop.is_set() or self.detached.is_set() or not state.get("client_count")
-                or not self.matches(state, self.current)):
-            upstream.stop.set()
-            return False
+        with self.handoff_lock:
+            if self.external:
+                return False
+            if (upstream.stop.is_set() or self.detached.is_set() or not state.get("client_count")
+                    or not self.matches(state, self.current)):
+                upstream.stop.set()
+                return False
         return True
 
     def _resume(self, upstream):
@@ -3112,14 +3124,16 @@ def relay_bridges(listener, link, reader, stream, rotation):
             stream.diagnostics.attach(link)
         while not stream.stop.is_set():
             if link is None:
-                rotation.detached.set()
-                manual = rotation.expected is None
+                with rotation.handoff_lock:
+                    rotation.detached.set()
+                    manual = rotation.expected is None
+                    if manual:
+                        rotation.attached.clear()
+                        rotation.replacement = None
+                        rotation.external = True
                 if manual:
                     # Release immediately on stop, including while the pipe
                     # is idle. A manual replacement can reuse this session.
-                    rotation.attached.clear()
-                    rotation.replacement = None
-                    rotation.external = True
                     with stream.upstream.lock:
                         stream.upstream.force.set()
                         live = stream.upstream.response
