@@ -59,6 +59,7 @@ import stat
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 import urllib.error
@@ -2531,6 +2532,15 @@ class Dispatcharr:
     def status(self):
         return self.request("GET", f"/proxy/ts/status/{self.uuid}")
 
+    def flushes_packets(self):
+        # 0.33 introduced mark_discontinuity(). Earlier releases discarded
+        # the short block on change_stream, so they still need OutputTail.
+        version = self.request("GET", "/api/core/version/")["version"]
+        match = re.match(r"^v?(\d+)\.(\d+)\.", version)
+        if not match:
+            raise ValueError("unknown Dispatcharr version")
+        return tuple(map(int, match.groups())) >= (0, 33)
+
     def profile_limit(self, source, profile):
         # Ask for the configured cap, never the potentially stale usage count.
         if type(source) is not int or source <= 0 or type(profile) is not int or profile <= 0:
@@ -2570,8 +2580,9 @@ class ApiFailure(Exception):
 class Rotation:
     """One failed chain at a time. Only the fetcher writes the saved order."""
 
-    def __init__(self, api, initial):
+    def __init__(self, api, initial, *, flushes_packets=False):
         self.api = api
+        self.flushes_packets = flushes_packets
         self.started = initial["started_at"]
         self.current = initial["stream_id"]
         self.origin = initial["buffer_index"]
@@ -2832,7 +2843,7 @@ class SwitchingUpstream(Upstream):
 
 
 class OutputTail:
-    """Resend the bytes Dispatcharr discarded on replacing its input command."""
+    """Legacy Dispatcharr discards unfinished fixed-size blocks on a switch."""
 
     def __init__(self):
         self.sent = 0
@@ -2859,6 +2870,95 @@ class OutputTail:
         self.sent -= missing
         self.cache.clear()
         return tail
+
+
+def protect_switch(pending, seen):
+    """Give Dispatcharr room for the discontinuity flag without losing payload.
+
+    It stamps the first packet of each PID in the first block. On payload-only
+    packets that costs two real bytes. Precede those with an adaptation-only
+    packet instead. It has no payload, so uses the previous continuity counter.
+    Mutate the queue itself so a pipe retry cannot lose or duplicate a marker.
+    """
+    offset = 0
+    while offset + 188 <= min(len(pending), 188 * 16):
+        if pending[offset] != 0x47:
+            raise ValueError("unaligned TS after switch")
+        pid = ((pending[offset + 1] & 31) << 8) | pending[offset + 2]
+        if pid != 0x1fff and pid not in seen:
+            seen.add(pid)
+            flags = pending[offset + 3]
+            if flags & 0x30 == 0x10:
+                marker = bytes((0x47, pid >> 8, pid & 255, 0x20 | ((flags - 1) & 15), 183, 0x80))
+                pending[offset:offset] = marker + b"\xff" * 182
+                offset += 188
+        offset += 188
+
+
+class RelayPipe:
+    """On Dispatcharr 0.33+ every complete packet read survives a URL switch.
+
+    Write directly to the input command's anonymous stdout pipe. The control
+    socket still reports its death. Keeping the writer lets us ask Linux for
+    the exact unread tail after the old reader closes, even after SIGKILL.
+    No intermediate socket queue, Redis access, or estimate from chunk counts.
+    """
+
+    def __init__(self, link, switching):
+        self.cache = bytearray()
+        self.sent = 0
+        self.seen = set() if switching else None
+        link.send(b"P")
+        if not select.select([link], [], [], 2)[0]:
+            raise TimeoutError("missing input pipe")
+        msg, fds, flags, _ = socket.recv_fds(link, 1, 1)
+        try:
+            if msg != b"P" or len(fds) != 1 or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
+                raise ValueError("invalid input pipe exchange")
+            fd = fds[0]
+            os.set_inheritable(fd, False)
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode) or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_WRONLY:
+                raise ValueError("expected a write-only pipe")
+            self.capacity = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+            os.set_blocking(fd, False)
+            self.fd = fds.pop()
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    def close(self):
+        os.close(self.fd)
+
+    def send(self, pending):
+        if self.seen is not None:
+            protect_switch(pending, self.seen)
+        # Linux PIPE_BUF is 4096. This write is atomic or returns EAGAIN.
+        size = min(16, len(pending) // 188) * 188
+        sent = os.write(self.fd, pending[:size])
+        if sent != size:
+            raise OSError("incomplete pipe write")
+        self.cache.extend(pending[:sent])
+        self.sent += sent
+        # The last read can cross the first block boundary. Dispatcharr
+        # marks that entire read before flushing (up to 8 KiB extra).
+        if self.sent >= 188 * 1361 + 8192:
+            self.seen = None
+        if len(self.cache) > self.capacity + 65536:
+            del self.cache[:-self.capacity - 187]
+        return sent
+
+    def unread(self):
+        poll = select.poll()
+        poll.register(self.fd, 0)
+        if not any(mask & select.POLLERR for _, mask in poll.poll(250)):
+            raise ValueError("old input pipe still has a reader")
+        queued, = struct.unpack("i", fcntl.ioctl(self.fd, termios.FIONREAD, bytes(4)))
+        # Dispatcharr flushes complete packets only. If its last read ended
+        # mid-packet, replay that packet from its sync byte.
+        missing = ((queued + 187) // 188) * 188
+        if queued < 0 or missing > len(self.cache):
+            raise ValueError("unconfirmed pipe offset")
+        return self.cache[-missing:] if missing else b""
 
 
 def check_peer(link):
@@ -2949,7 +3049,10 @@ def relay_bridges(listener, link, reader, stream, rotation):
     """Preserve the writer across source changes in this tune only."""
     pending = bytearray()
     history = OutputTail()
+    pipe = None
     try:
+        if rotation.flushes_packets and link is not None:
+            pipe = RelayPipe(link, False)
         while not stream.stop.is_set():
             if link is None:
                 rotation.detached.set()
@@ -2976,7 +3079,13 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 target = rotation.expected or state.get("stream_id")
                 if not target or not rotation.matches(state, target) or state["url"] != url:
                     raise ValueError("unexpected source or new session")
-                tail = history.rewind(state, rotation.origin)
+                if pipe is not None:
+                    tail = pipe.unread()
+                    pipe.close()
+                    pipe = None
+                    pipe = RelayPipe(link, target != rotation.current)
+                else:
+                    tail = history.rewind(state, rotation.origin)
                 pending[:0] = tail
                 log(f"failover: bridge replaced, replaying {len(tail)} unpublished bytes")
                 rotation.replacement = target, url, ua
@@ -2985,8 +3094,9 @@ def relay_bridges(listener, link, reader, stream, rotation):
             # Pause the pipe when the bridge is full. Keep watching for
             # disconnects and shutdown without timing out a slow consumer.
             sending = len(pending) >= 188
+            output = pipe.fd if pipe is not None else link
             ready, writable, _ = select.select([link] if sending else [link, reader],
-                                               [link] if sending else [], [], 0.25)
+                                               [output] if sending else [], [], 0.25)
             if link in ready:
                 link.close()
                 link = None
@@ -2996,19 +3106,22 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 if not piece:
                     break
                 pending.extend(piece)
-            if link in writable:
-                packet = pending[:min(188 * 16, len(pending) // 188 * 188)]
+            if output in writable:
                 try:
-                    sent = link.send(packet)
+                    if pipe is not None:
+                        sent = pipe.send(pending)
+                    else:
+                        packet = pending[:min(188 * 16, len(pending) // 188 * 188)]
+                        sent = link.send(packet)
+                        if sent != len(packet):  # SOCK_SEQPACKET messages are atomic.
+                            raise OSError("incomplete bridge packet")
+                        history.record(packet)
                 except BlockingIOError:
                     continue
                 except (BrokenPipeError, ConnectionResetError):
                     link.close()
                     link = None
                     continue
-                if sent != len(packet):  # SOCK_SEQPACKET messages are atomic.
-                    raise OSError("incomplete bridge packet")
-                history.record(packet)
                 del pending[:sent]
     except Exception as exc:
         log(f"failover: stopped unsafe handoff ({type(exc).__name__})")
@@ -3016,6 +3129,8 @@ def relay_bridges(listener, link, reader, stream, rotation):
         stream.shutdown()
         rotation.attached.set()
         abort_read(stream.upstream.response)
+        if pipe is not None:
+            pipe.close()
         if link is not None:
             link.close()
         os.close(reader)
@@ -3031,7 +3146,7 @@ def serve_channel(listener, channel):
     initial = api.status()
     if not initial.get("stream_id") or initial.get("url") != url or float(initial["started_at"]) <= 0:
         raise ValueError("cannot identify Dispatcharr session")
-    rotation = Rotation(api, initial)
+    rotation = Rotation(api, initial, flushes_packets=api.flushes_packets())
     stream = Stream(url, ua)
     stream.upstream = SwitchingUpstream(url, ua, stream.reservoir, stream.parser, stream.stop)
     stream.upstream.rotation = rotation
@@ -3086,6 +3201,9 @@ def run_dispatcharr_input():
         check_peer(link)
         link.sendall(json.dumps([URL, UA]).encode())
         while data := link.recv(65536):
+            if data == b"P":  # control message, never a whole TS packet
+                socket.send_fds(link, [b"P"], [sys.stdout.fileno()])
+                continue
             write_all(sys.stdout.buffer, data)
             sys.stdout.buffer.flush()
 

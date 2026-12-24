@@ -7,6 +7,7 @@ or calls a switch. A second stream request is counted even if it overlaps.
 import http.server
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -21,8 +22,9 @@ from .harness import RESERVOIR
 
 @pytest.mark.e2e
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux local peer credentials")
+@pytest.mark.parametrize("modern", [False, True], ids=["legacy", "flush-on-switch"])
 @pytest.mark.parametrize("stop_during_open", [False, True])
-def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open):
+def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
     key = tmp_path / "key"
     key.write_text("loopback-test")
     key.chmod(0o600)
@@ -34,18 +36,36 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open):
     changed = threading.Event()
     primary_ready = threading.Event()
     guard = threading.Lock()
-    calls, saved, bridges = [], [], []
+    calls, saved, bridges, readers = [], [], [], []
     active = peak = 0
     selected = 1
     chunk = 188 * 1361
     published = 0
     log = tmp_path / "delaybuf.log"
 
+    def drain(proc, path):
+        # Dispatcharr reads from the pipe until it kills the command, then
+        # closes its reader even if the independent worker is still alive.
+        with proc.stdout as pipe, path.open("wb", buffering=0) as out:
+            while proc.poll() is None:
+                if select.select([pipe], [], [], 0.05)[0]:
+                    data = os.read(pipe.fileno(), 8192)
+                    if not data:
+                        break
+                    out.write(data)
+
     def start(source):
-        with (tmp_path / str(source)).open("wb") as out:
-            bridges.append(subprocess.Popen(
-                [sys.executable, str(RESERVOIR), f"{url}/{source}.ts", "test-agent"],
-                stdout=out, env=env))
+        path = tmp_path / str(source)
+        cmd = [sys.executable, str(RESERVOIR), f"{url}/{source}.ts", "test-agent"]
+        if modern:
+            path.touch()
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env)
+            bridges.append(proc)
+            readers.append(threading.Thread(target=drain, args=(proc, path), daemon=True))
+            readers[-1].start()
+        else:
+            with path.open("wb") as out:
+                bridges.append(subprocess.Popen(cmd, stdout=out, env=env))
 
     def stop_channel():
         # Keep the status API available until the worker confirms the stop.
@@ -55,6 +75,8 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open):
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5)
+        for thread in readers:
+            thread.join(timeout=2)
         deadline = time.monotonic() + 4
         while log.exists() and "stream wrapper exit" not in log.read_text() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -95,7 +117,9 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open):
                         active -= 1
                 return
             assert self.headers.get("X-API-Key") == "loopback-test"
-            if self.path.startswith("/api/channels/channels/"):
+            if self.path == "/api/core/version/":
+                self.reply(version="0.35.1" if modern else "0.31.0")
+            elif self.path.startswith("/api/channels/channels/"):
                 self.reply(uuid=channel, streams=[
                     dict(id=i, m3u_account=1, url=f"{url}/{i}.ts") for i in (1, 2)])
             elif self.path == f"/api/channels/streams/{selected}/":
@@ -115,7 +139,11 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open):
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {"stream_id": 2}
             bridges[0].terminate()
             bridges[0].wait(timeout=5)
-            published = (tmp_path / "1").stat().st_size // chunk
+            if modern:
+                readers[0].join(timeout=2)
+                assert not readers[0].is_alive()
+            size = (tmp_path / "1").stat().st_size
+            published = (size + (chunk - 1 if modern else 0)) // chunk
             selected = 2
             start(2)
             self.reply(stream_id=2)

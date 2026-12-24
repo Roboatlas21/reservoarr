@@ -1,5 +1,6 @@
 """Linux input bridges, with real message boundaries and socket backpressure."""
 import os
+import select
 import socket
 import threading
 import time
@@ -10,6 +11,77 @@ import pytest
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux input bridges")
 HELLO = b'["feed", "agent"]'
+
+
+@pytest.mark.parametrize(("version", "flushes"), [
+    ("0.31.0", False), ("v0.32.1", False), ("0.33.0", True), ("0.35.1", True), ("1.0.0", True),
+])
+def test_switch_semantics(resv, version, flushes):
+    api = object.__new__(resv.Dispatcharr)
+    api.request = Mock(return_value={"version": version})
+    assert api.flushes_packets() is flushes
+    api.request.assert_called_once_with("GET", "/api/core/version/")
+    api.request.return_value = {"version": "unknown"}
+    with pytest.raises(ValueError):
+        api.flushes_packets()
+
+
+def ts(pid, cc, byte=0x55):
+    return bytes((0x47, 0x40 | (pid >> 8), pid & 255, 0x10 | cc)) + bytes([byte]) * 184
+
+
+def test_switch_preserves_all_payload_and_counters(resv):
+    video, audio = ts(256, 0), ts(257, 4)
+    pcr = b"\x47\x41\x02\x30\x07\x10" + bytes(182)
+    data = bytearray(video + audio + ts(256, 1) + ts(8191, 0) + pcr)
+    seen = set()
+    resv.protect_switch(data, seen)
+    # No payload in either new packet. Counter 0 wraps back to 15.
+    mark = b"\xb7\x80" + b"\xff" * 182
+    assert data == (b"\x47\x01\x00\x2f" + mark + video +
+                    b"\x47\x01\x01\x23" + mark + audio + ts(256, 1) + ts(8191, 0) + pcr)
+    before = bytes(data)
+    resv.protect_switch(data, seen)  # retry an interrupted write
+    assert bytes(data) == before
+    assert seen == {256, 257, 258}
+
+
+@pytest.mark.parametrize("read_size", [0, 1, 187, 188, 189, 188 * 16])
+def test_switch_after_partial_read(resv, read_size):
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    reader, writer = os.pipe()
+    with left, right, os.fdopen(writer, "wb") as output, ExitStack() as stack:
+        socket.send_fds(right, [b"P"], [output.fileno()])
+        pipe = resv.RelayPipe(left, False)
+        stack.callback(pipe.close)
+        assert right.recv(10) == b"P"
+        assert not os.get_inheritable(pipe.fd)
+        data = bytearray(b"".join(ts(256, i, i) for i in range(16)))
+        with os.fdopen(reader, "rb", buffering=0) as stream:
+            # Exercise cache eviction. Only the final unread bytes matter.
+            for _ in range(100):
+                assert pipe.send(data) == len(data)
+                assert stream.read(len(data)) == data
+            assert pipe.send(data) == len(data)
+            assert stream.read(read_size) == data[:read_size]
+        assert pipe.unread() == data[read_size // 188 * 188:]
+
+
+def test_pipe_validation(resv):
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    reader, writer = os.pipe()
+    with left, right, os.fdopen(writer, "wb") as out, os.fdopen(reader, "rb") as inp, ExitStack() as stack:
+        socket.send_fds(right, [b"P"], [inp.fileno()])
+        with pytest.raises(ValueError, match="write-only"):
+            resv.RelayPipe(left, True)
+        socket.send_fds(right, [b"P"], [out.fileno()])
+        pipe = resv.RelayPipe(left, True)
+        stack.callback(pipe.close)
+        with pytest.raises(ValueError, match="reader"):
+            pipe.unread()
+        data = bytearray(ts(256, 9))
+        assert pipe.send(data) == 376
+        assert os.read(reader, 376)[188:] == ts(256, 9)
 
 
 @pytest.fixture
@@ -106,6 +178,52 @@ def test_idle_replacement_still_checks_for_channel_stop(resv, bridges, stream, r
     assert time.monotonic() - start < 1
     rotation.api.status.assert_called_once()
     assert stream.stop.is_set()
+
+
+def test_switch_with_backlogged_pipe(resv, bridges, stream, rotation, tmp_path):
+    """A killed input leaves both unread pipe data and unsent worker data."""
+    listener, connect = bridges
+    rotation.flushes_packets = True
+    rotation.api.status.return_value["buffer_index"] = 1  # a very short published block
+    source = tmp_path / "feed.ts"
+    data = b"".join(ts(256, i % 16, i % 251) for i in range(8192))
+    source.write_bytes(data)
+
+    def transfer(peer):
+        assert peer.recv(10) == b"P"
+        r, w = os.pipe()
+        with os.fdopen(w, "wb") as writer:
+            socket.send_fds(peer, [b"P"], [writer.fileno()])
+        return os.fdopen(r, "rb", buffering=0)
+
+    peer = connect()
+    link, _, _ = resv.accept_bridge(listener)
+    reader = os.open(source, os.O_RDONLY)
+    relay = threading.Thread(target=resv.relay_bridges, args=(listener, link, reader, stream, rotation), daemon=True)
+    relay.start()
+    try:
+        with transfer(peer) as pipe:
+            assert select_ready(pipe)
+            # Only seven whole packets are published. Drop the partial eighth.
+            assert pipe.read(188 * 7 + 91) == data[:188 * 7 + 91]
+        peer.close()
+        output = bytearray()
+        with transfer(connect()) as pipe:
+            while select_ready(pipe):
+                piece = pipe.read(8192)
+                if not piece:
+                    break
+                output.extend(piece)
+        assert output[:6] == b"\x47\x01\x00\x26\xb7\x80"
+        assert output[188:] == data[188 * 7:]
+    finally:
+        stream.shutdown()
+        relay.join(timeout=2)
+    assert not relay.is_alive()
+
+
+def select_ready(pipe):
+    return bool(select.select([pipe], [], [], 2)[0])
 
 
 @pytest.mark.parametrize("mode", ["startup", "replacement", "stop"])
