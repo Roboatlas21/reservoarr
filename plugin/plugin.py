@@ -1,13 +1,13 @@
 """reservoarr Dispatcharr plugin.
 
-Installs `reservoarr.py` into /data/reservoarr/ on first load (and on upgrades),
+Installs `reservoarr.py` into /data/reservoarr_failover/ on first load (and on upgrades),
 then exposes a "Generate Stream Profile" action that creates a StreamProfile
 row pointing at it. The script itself is stdlib-only Python and reads tuning
 from environment variables. Automatic failover is a separate opt-in profile
 setting. Container environment variables do not reach the script
 (Dispatcharr starts its workers through `su -`); they go in a stream profile
 with command `/usr/bin/env`.
-See https://github.com/brko7/reservoarr/blob/main/docs/TUNABLES.md.
+See https://github.com/Roboatlas21/reservoarr/blob/b290128ab8321e91c3b1db94097e59d62d8e4a5a/docs/TUNABLES.md.
 
 If the script can't be installed the plugin still loads: an exception from
 Plugin() leaves the user with "This plugin has no configurable settings" and the
@@ -32,13 +32,13 @@ logger = logging.getLogger(__name__)
 
 
 class Plugin:
-    name = "reservoarr"
+    name = "Reservoarr Failover"
     version = "6.13.0"
-    description = "Delay-buffer stream profile that absorbs IPTV CDN gaps so Plex Live TV stops dying"
+    description = "Roboatlas21 fork b290128. Automatic failover with one active feed per channel, a 30s buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
-    help_url = "https://github.com/brko7/reservoarr"
+    help_url = "https://github.com/Roboatlas21/reservoarr/blob/b290128ab8321e91c3b1db94097e59d62d8e4a5a/docs/FAILOVER.md"
 
-    dst_dir = "/data/reservoarr"
+    dst_dir = "/data/reservoarr_failover"
     dst_script = dst_dir + "/reservoarr.py"
 
     plugin_dir = Path(__file__).resolve().parent
@@ -68,7 +68,7 @@ class Plugin:
                 "id": "profile_name",
                 "label": "Profile Name *",
                 "type": "string",
-                "default": "reservoarr",
+                "default": "Reservoarr Failover",
                 "description": "Name shown in Dispatcharr's Stream Profile picker.",
             },
             {
@@ -87,17 +87,17 @@ class Plugin:
                 "description": "Keep the buffer on a switch and move failed streams to the end "
                                "of this channel's saved order once a backup supplies video. "
                                "Requires a private Dispatcharr admin API key file at "
-                               "/data/reservoarr/dispatcharr.key. See docs/FAILOVER.md.",
+                               "/data/reservoarr_failover/dispatcharr.key. See docs/FAILOVER.md.",
             },
             {
                 "id": "next_steps",
                 "label": "After you click Generate",
                 "type": "info",
-                "description": "1) A Stream Profile named 'reservoarr' appears in Settings → "
+                "description": "1) A Stream Profile named 'Reservoarr Failover' appears in Settings → "
                                "Stream Profiles. 2) If you ticked 'Set as default' "
                                "above, every channel uses it automatically; otherwise assign "
                                "it per-channel under Channels → Edit. 3) Tune a channel in "
-                               "your client and tail /data/scripts/logs/delaybuf.log — you "
+                               "your client and tail /data/reservoarr_failover/logs/delaybuf.log — you "
                                "should see 'cushion=NNs(pcr)' climb to ~30s within ~60s. "
                                "Full walkthrough + troubleshooting at the GitHub link below.",
             },
@@ -105,11 +105,11 @@ class Plugin:
                 "id": "tuning_note",
                 "label": "Tuning",
                 "type": "info",
-                "description": "Defaults are production-validated and fit most providers. "
+                "description": "This build uses a 30s target, 12s dry exit and stereo AAC with gap filling. "
                                "To override (cushion target, watchdog thresholds, audio language, "
                                "TS-corruption detector arming, etc.), create a separate stream "
                                "profile with command /usr/bin/env and parameters "
-                               "'RESV_X=value /data/reservoarr/reservoarr.py {streamUrl} {userAgent}'. "
+                               "'RESV_X=value /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}'. "
                                "Variables set on the Dispatcharr container are NOT seen by the "
                                "script. Generate Stream Profile resets any profile of its name, so don't "
                                "edit that one. Full reference at the GitHub link.",
@@ -130,10 +130,10 @@ class Plugin:
                 "label": "Generate Stream Profile",
                 "button_label": "Generate Stream Profile",
                 "button_color": "green",
-                "description": "Create the reservoarr Stream Profile (or update it if it exists).",
+                "description": "Create the Reservoarr Failover Stream Profile (or update it if it exists).",
                 "confirm": {
                     "required": True,
-                    "title": "Create reservoarr Stream Profile?",
+                    "title": "Create Reservoarr Failover Stream Profile?",
                     "message": "Refresh Dispatcharr in your browser after this completes for "
                                "the new profile to appear in the picker.",
                 },
@@ -143,7 +143,7 @@ class Plugin:
                 "label": "Reinstall script",
                 "button_label": "Reinstall reservoarr.py",
                 "button_color": "blue",
-                "description": "Re-copy reservoarr.py into /data/reservoarr/ (useful after a "
+                "description": "Re-copy reservoarr.py into /data/reservoarr_failover/ (useful after a "
                                "plugin update if the install step was skipped).",
             },
         ]
@@ -278,7 +278,7 @@ class Plugin:
         return bool(name) and bool(re.match(r"^[\w .\-]{1,64}$", name))
 
     def _generate_profile(self):
-        name = (self.settings.get("profile_name") or "reservoarr").strip()
+        name = (self.settings.get("profile_name") or "Reservoarr Failover").strip()
         if not self._valid_profile_name(name):
             return {"status": "error",
                     "message": "Profile name must be 1-64 chars, letters/digits/space/.-_ only."}
@@ -288,9 +288,11 @@ class Plugin:
             return {"status": "error", "message": install_problem}
 
         existing = StreamProfile.objects.filter(name__iexact=name).first()
+        if existing and self.dst_script not in (existing.command + " " + (existing.parameters or "")).split():
+            return {"status": "error", "message": "Choose another name. This profile belongs to a different installation."}
         defaults = {
-            "command": self.dst_script,
-            "parameters": "{streamUrl} {userAgent}",
+            "command": "/usr/bin/env",
+            "parameters": "RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs " + shlex.quote(self.dst_script) + " {streamUrl} {userAgent}",
             "is_active": True,
             "locked": False,
         }
@@ -304,9 +306,9 @@ class Plugin:
             if not usable:
                 return {"status": "error",
                         "message": f"Automatic failover needs a readable, private API key file at {key} (mode 600)."}
-            defaults["command"] = "/usr/bin/env"
             defaults["parameters"] = ("RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} "
-                                      + shlex.quote(self.dst_script) + " {streamUrl} {userAgent}")
+                                      + "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key "
+                                      + defaults["parameters"])
         if existing:
             if existing.locked:
                 return {"status": "error",

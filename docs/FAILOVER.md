@@ -6,15 +6,15 @@ This experimental input profile keeps a reservoir across stream changes on the s
 
 Use a Linux Dispatcharr installation with a local API, the `{channelId}` input placeholder, and raw MPEG-TS streams. Try a separate test profile first. Every candidate must be usable by the same input profile. Prefer feeds carrying the same program, codecs and audio layout.
 
-1. Install this branch's script and plugin together. This development branch keeps the upstream version number. If a script of the same version is already installed, use **Reinstall script** with the package built from this branch.
-2. Store a dedicated Dispatcharr administrator API key as a single line in `/data/reservoarr/dispatcharr.key`. Make the file readable only by the runtime user (mode 600). The worker sends it to the local Dispatcharr HTTP port through the X-API-Key header. Keep it out of profile parameters and logs.
+1. Import the separate Reservoarr Failover ZIP. The packaged profile sets the private key path to `/data/reservoarr_failover/dispatcharr.key`. This development branch keeps the upstream version number. If a script of the same version is already installed, use **Reinstall script** with the package built from this branch.
+2. Store a dedicated Dispatcharr administrator API key as a single line in `/data/reservoarr_failover/dispatcharr.key`. Make the file readable only by the runtime user (mode 600). The worker sends it to the local Dispatcharr HTTP port through the X-API-Key header. Keep it out of profile parameters and logs.
 3. Choose a new profile name, enable **Automatic stream failover (experimental)** and generate the profile. Assign it to the test channel. The standard profile keeps its existing behavior when the switch is off. Generating a profile replaces any previous parameters on a profile of the same name.
 4. Check that the channel has ordered, non-stale provider streams. Configure credentials and concurrent connection limits in Dispatcharr. Multiple logins can be used for different channels. The worker never opens a second feed in the background.
 
 For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example retains a 30-second target, a 12-second dry exit, AAC and audio gap filling.
 
 ```text
-RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 /data/reservoarr/reservoarr.py {streamUrl} {userAgent}
+RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_LOG_DIR=/data/reservoarr_failover/logs RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
 ```
 
 | Profile option | Default | Meaning |

@@ -33,3 +33,10 @@ drafts/
 
 # Session handoff notes (operator-local, contain private ops detail — never publish)
 handoff-*.md
+
+# Local Dispatcharr credentials and generated plugin archives
+dispatcharr.key
+dispatcharr.key.*
+dispatcharr.key~
+/reservoarr-*.zip
+/reservoarr_failover-*.zip

@@ -1,4 +1,21 @@
-# reservoarr
+# Reservoarr Failover
+
+This branch builds a separate Dispatcharr plugin that can run alongside stock Reservoarr.
+Run `python3 tools/build_zip.py` from the checkout, then import the resulting
+`reservoarr_failover-<version>.zip` in Dispatcharr. GitHub's **Download ZIP** contains the source tree.
+The plugin importer needs the ZIP created by the build script.
+
+The generated **Reservoarr Failover** profile uses a 30-second buffer target, a 12-second dry exit,
+stereo AAC and audio gap filling. Enable **Automatic stream failover** before generating the profile
+to switch between sources. See the [failover setup and limits](docs/FAILOVER.md).
+Keep the private API key on the Dispatcharr server in `/data/reservoarr_failover/dispatcharr.key`
+with mode `0600` and the parent directory set to `0700`. The build needs no credentials.
+
+Manual ZIP installs require manual updates. Import a new build to update this plugin, then use
+**Reinstall script** if the version stayed the same. Select the stock profile to switch back.
+Any saved changes to channel stream order remain in Dispatcharr.
+
+## Upstream Reservoarr documentation
 
 [![ci](https://github.com/brko7/reservoarr/actions/workflows/ci.yml/badge.svg)](https://github.com/brko7/reservoarr/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/brko7/reservoarr?display_name=tag&sort=semver)](https://github.com/brko7/reservoarr/releases/latest)
@@ -26,7 +43,7 @@ Single-file, **stdlib-only at runtime** (Python ≥3.11). Spawns ffmpeg as a sub
 
 If your provider streams cleanly and Plex stays happy, you don't need this.
 
-## Install
+## Install stock Reservoarr
 
 ### Option 1 — Dispatcharr plugin (recommended)
 
@@ -39,8 +56,6 @@ If your provider streams cleanly and Plex stays happy, you don't need this.
 If you didn't set it as default in step 3, assign it per-channel: Channels → Edit → **Stream Profile** → `reservoarr`.
 
 That's it. Now [tune a channel](#first-channel-tune) to confirm it's working.
-
-**Experimental automatic failover** is available on this branch. It keeps the reservoir alive during a Dispatcharr stream change, opens one upstream at a time and moves failed sources to the end of the channel's saved list after a replacement supplies video. It is off by default. Read [setup and limitations](docs/FAILOVER.md) before enabling it.
 
 > Tuning (cushion size, watchdog thresholds, log directory, audio language, etc.) uses `RESV_*` variables, but **not as container environment variables** — Dispatcharr starts its workers through `su -`, which clears them, so a variable set on the container (Docker, Unraid) is ignored. Put them in a stream profile: command `/usr/bin/env`, parameters `RESV_X=value /data/reservoarr/reservoarr.py {streamUrl} {userAgent}`. Create a separate profile for it; **Generate Stream Profile** resets the one it made. Defaults fit most providers, so override only with evidence. Full steps and the variable list: [docs/TUNABLES.md](docs/TUNABLES.md#where-settings-go).
 

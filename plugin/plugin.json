@@ -1,11 +1,13 @@
 {
-  "name": "reservoarr",
+  "name": "Reservoarr Failover",
   "version": "6.13.0",
-  "description": "Delay-buffer stream profile that absorbs IPTV CDN gaps so Plex Live TV stops dying",
+  "description": "Roboatlas21 fork b290128. Automatic failover with one active feed per channel, a 30s buffer target, 12s dry exit, stereo AAC and audio gap filling.",
   "author": "brko7",
-  "maintainers": ["brko7"],
+  "maintainers": [
+    "Roboatlas21"
+  ],
   "min_dispatcharr_version": "v0.25.0",
-  "help_url": "https://github.com/brko7/reservoarr",
+  "help_url": "https://github.com/Roboatlas21/reservoarr/blob/b290128ab8321e91c3b1db94097e59d62d8e4a5a/docs/FAILOVER.md",
   "license": "MIT",
-  "repo_url": "https://github.com/brko7/reservoarr"
+  "repo_url": "https://github.com/Roboatlas21/reservoarr"
 }

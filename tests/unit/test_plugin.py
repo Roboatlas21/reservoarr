@@ -1,7 +1,7 @@
 """The Dispatcharr plugin (plugin/plugin.py) on storage that refuses things.
 
 Loads the real plugin.py with its Django import stubbed. `box` is one
-install: /data/reservoarr is a folder under tmp_path, and a test sets up what is
+install: /data/reservoarr_failover is a folder under tmp_path, and a test sets up what is
 in it and what is refused before calling box.load(), which is what Dispatcharr
 does (Plugin()). An exception there is "This plugin has no configurable
 settings" for the user.
@@ -13,6 +13,7 @@ import errno
 import importlib.util
 import os
 import resource
+import shlex
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -119,7 +120,8 @@ def box(tmp_path, monkeypatch):
     spec.loader.exec_module(mod)
     cls = mod.Plugin
     cls.src_script = REPO_ROOT / "reservoarr.py"      # only the zip has it next to plugin.py
-    cls.dst_dir = str(tmp_path / "reservoarr")
+    assert cls.dst_dir == "/data/reservoarr_failover"
+    cls.dst_dir = str(tmp_path / "reservoarr_failover")
     cls.dst_script = cls.dst_dir + "/reservoarr.py"
 
     box = Box(cls, profiles, monkeypatch)
@@ -363,15 +365,43 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
     assert not box.profiles
     key = box.dir / "dispatcharr.key"
     key.write_text("test-value")
+    key.chmod(0o644)
+    with pytest.raises(RuntimeError, match="private API key file"):
+        run(plugin, "generate_profile", automatic_failover=True)
+    assert not box.profiles
     key.chmod(0o600)
     assert run(plugin, "generate_profile", automatic_failover=True)["status"] == "ok"
     profile = box.profiles[0]
     assert profile.command == "/usr/bin/env"
     assert "test-value" not in profile.parameters
-    assert "RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId}" in profile.parameters
+    expected = [
+        "RESV_TARGET_S=30", "RESV_DRY_EXIT_S=12", "RESV_AUDIO_CODEC=aac",
+        "RESV_AUDIO_FILL_GAPS=1", "RESV_LOG_DIR=/data/reservoarr_failover/logs",
+        str(box.script), "{streamUrl}", "{userAgent}",
+    ]
+    assert shlex.split(profile.parameters) == [
+        "RESV_FAILOVER=1", "RESV_CHANNEL_ID={channelId}",
+        "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", *expected,
+    ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
-    assert profile.command == str(box.script)
-    assert profile.parameters == "{streamUrl} {userAgent}"
+    assert box.profiles == [profile]
+    assert profile.command == "/usr/bin/env"
+    assert shlex.split(profile.parameters) == expected
+
+
+@pytest.mark.parametrize("command,parameters", [
+    ("/data/reservoarr/reservoarr.py", "{streamUrl} {userAgent}"),
+    ("/usr/bin/env", "RESV_TARGET_S=30 /data/reservoarr/reservoarr.py {streamUrl} {userAgent}"),
+])
+def test_never_regenerate_over_stock_profile(box, command, parameters):
+    plugin = box.load()
+    stock = FakeProfile(name="reservoarr", command=command, parameters=parameters)
+    box.profiles.append(stock)
+    with pytest.raises(RuntimeError, match="different installation"):
+        run(plugin, "generate_profile", profile_name="Reservoarr")
+    run(plugin, "generate_profile")
+    assert (stock.command, stock.parameters) == (command, parameters)
+    assert [p.name for p in box.profiles] == ["reservoarr", "Reservoarr Failover"]
 
 
 def test_generate_and_reinstall_when_all_is_well(box):
@@ -379,7 +409,9 @@ def test_generate_and_reinstall_when_all_is_well(box):
     result = run(plugin, "generate_profile")
     assert result["status"] == "ok"
     assert "could not be installed" not in result["message"]
-    assert [(p.name, p.command) for p in box.profiles] == [("reservoarr", str(box.script))]
+    assert [(p.name, p.command) for p in box.profiles] == [("Reservoarr Failover", "/usr/bin/env")]
+    assert "RESV_FAILOVER=" not in box.profiles[0].parameters
+    assert str(box.script) in box.profiles[0].parameters
     box.script.write_bytes(OLD)
     assert run(plugin, "reinstall")["status"] == "ok"
     box.assert_current(plugin)
