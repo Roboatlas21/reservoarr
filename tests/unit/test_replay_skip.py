@@ -4,6 +4,8 @@ seam and releases the rest untouched; anything it cannot place passes through
 as before."""
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 PID = 0x100
@@ -220,6 +222,33 @@ class Replayed:
 
     def geturl(self):
         return "http://edge.test/live/stream.ts"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_replay_clock_belongs_to_one_stream_id(resv, stream, enabled):
+    """Switch A -> B, then reconnect to B. All three feeds use the same PCR PID."""
+    resv.REPLAY_SKIP = enabled
+    primary = ts_stream(80, 100, step=0.025)
+    backup = ts_stream(85, 105, step=0.025)
+    retry = ts_stream(100, 110, step=0.025)
+    up = stream.upstream
+    up.rotation = Mock(current=1, external=False)
+    responses = [Replayed(data) for data in (primary, backup, retry)]
+    for response in responses:
+        response.close = Mock()
+    responses[-1].close.side_effect = stream.stop.set
+    up.open_source = Mock(side_effect=responses)
+
+    def advance(_upstream):
+        up.rotation.current = 2
+        return True
+
+    up.rotation.advance.side_effect = advance
+    up.run()
+    # The first 15 seconds of B belong to a different clock. Only the
+    # reconnect to B can discard packets up to B's own last PCR (105).
+    tail = retry[offset_of_pcr(retry, 105.025):] if enabled else retry
+    assert b"".join(stream.reservoir.chunks) == primary + backup + tail
 
 
 @pytest.fixture

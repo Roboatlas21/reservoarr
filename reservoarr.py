@@ -1569,6 +1569,7 @@ class Upstream:
 
     def run(self):
         first = True
+        previous_source = None
         tries_without_data = 0
         while not self.stop.is_set():
             flushed = False
@@ -1587,8 +1588,12 @@ class Upstream:
                 r = self.open_source(req) if self.rotation else urllib.request.urlopen(req, timeout=30)
                 with self.lock:
                     self.response = r
-                self.replay.arm(allowed=not flushed)
+                # Equal PCRs on different feeds do not imply repeated video.
+                # Only a successful open starts a new source's clock.
+                source = self.rotation.current if self.rotation else None
+                self.replay.arm(allowed=not flushed and source == previous_source)
                 self.parser.on_reconnect()
+                previous_source = source
                 log(f"upstream connected edge={edge_of(r.geturl())}")
                 if not first:
                     self.reconnects += 1

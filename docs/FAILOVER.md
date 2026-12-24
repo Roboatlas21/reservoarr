@@ -48,6 +48,8 @@ The worker reads the ordered list through the channels API and requests a switch
 
 A backup must supply a video random-access point recognized by the TS parser and at least 0.4 seconds of moving PCR. Until then its first bytes are held back, up to 8 MiB. This is a transport-level check. It cannot prove the player can decode the feed or that it carries the intended program.
 
+When `RESV_REPLAY_SKIP=1`, a manual or automatic change of stream ID starts a new clock. The worker keeps the start of the replacement even if its timestamps overlap the old feed. A later reconnect to that same stream can skip video already received from it.
+
 | Initial order | Event | Saved order |
 | --- | --- | --- |
 | A, B, C | A fails, B supplies video | B, C, A |
