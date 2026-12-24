@@ -49,6 +49,9 @@ def test_only_public_inputs_in_separate_package(checkout):
 
 
 def test_refuse_link_to_private_file(checkout):
+    version = json.loads((checkout / "plugin/plugin.json").read_text())["version"]
+    package = checkout / f"reservoarr_failover-{version}.zip"
+    package.write_bytes(b"previous build")
     logo = checkout / "plugin/logo.png"
     logo.unlink()
     logo.symlink_to("dispatcharr.key")
@@ -57,3 +60,4 @@ def test_refuse_link_to_private_file(checkout):
     assert result.returncode != 0
     assert "Expected a regular source file" in result.stderr
     assert "dummy-local-value" not in result.stderr
+    assert package.read_bytes() == b"previous build"

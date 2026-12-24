@@ -7,6 +7,7 @@ from __future__ import annotations
 import email.message
 import io
 import urllib.error
+from unittest.mock import Mock
 
 import pytest
 
@@ -67,6 +68,18 @@ def test_gives_up_after_the_configured_tries_without_data(resv, stream, run, cap
     assert sleeps == [1, 2]
     assert stream.reservoir.eof is True
     assert "giving up: no data after 3 upstream attempts" in capsys.readouterr().err
+
+
+def test_empty_attempts_count_across_handoffs(resv, stream, run, monkeypatch):
+    upstream = stream.upstream
+    upstream.rotation = Mock(external=False)
+    monkeypatch.setattr(upstream, "open_source", Mock(side_effect=forbidden), raising=False)
+    monkeypatch.setattr(stream.stop, "wait", Mock(side_effect=AssertionError("unexpected retry")))
+    upstream.rotation.advance.side_effect = [True, True, False]
+    run([], giveup=3)
+    assert upstream.open_source.call_count == 3
+    assert upstream.rotation.advance.call_count == 2
+    assert stream.reservoir.eof
 
 
 def test_default_keeps_retrying_as_before(resv, run, capsys):

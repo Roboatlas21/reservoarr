@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -23,7 +24,16 @@ FILES = {
 
 def build(root: Path, output: Path, epoch: int) -> str:
     timestamp = time.gmtime(epoch)[:6]
-    with zipfile.ZipFile(output, "w") as archive:
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / output.name
+        write_zip(root, candidate, timestamp)
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        candidate.replace(output)
+    return digest
+
+
+def write_zip(root: Path, candidate: Path, timestamp: tuple[int, ...]) -> None:
+    with zipfile.ZipFile(candidate, "w") as archive:
         for name, source in FILES.items():
             path = root / source
             if path.resolve() != path or not path.is_file():
@@ -32,7 +42,6 @@ def build(root: Path, output: Path, epoch: int) -> str:
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
             archive.writestr(entry, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-    return hashlib.sha256(output.read_bytes()).hexdigest()
 
 
 if __name__ == "__main__":

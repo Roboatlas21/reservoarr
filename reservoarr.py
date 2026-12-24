@@ -1622,19 +1622,18 @@ class Upstream:
             held = b"" if self.flush_requested else self.replay.release_held()
             if held:
                 self.ingest(held)
-            if self.rotation and not self.flush_requested:
-                # drain() closed the old response, including on a forced stall.
-                # No replacement is ever opened by a watchdog or API thread.
-                if self.rotation.advance(self):
-                    tries_without_data = 0
-                    continue
-                if self.stop.is_set():
-                    break
             if self.arrived_total == 0:
                 tries_without_data += 1
                 if GIVEUP_TRIES and tries_without_data >= GIVEUP_TRIES:
                     log(f"giving up: no data after {tries_without_data} upstream attempts "
                         f"(RESV_GIVEUP_TRIES={GIVEUP_TRIES}); exiting so Dispatcharr can try the next stream")
+                    break
+            if self.rotation and not self.flush_requested:
+                # drain() closed the old response, including on a forced stall.
+                # A replacement command is not evidence of media arriving.
+                if self.rotation.advance(self):
+                    continue
+                if self.stop.is_set():
                     break
             if self.force.is_set():
                 continue                                             # intentional reconnect: flush + reconnect now, no backoff
