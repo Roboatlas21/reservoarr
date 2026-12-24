@@ -21,13 +21,16 @@ from .harness import RESERVOIR
 
 @pytest.mark.e2e
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux local peer credentials")
-def test_automatic_failover(tmp_path, synth_ts):
+@pytest.mark.parametrize("stop_during_open", [False, True])
+def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open):
     key = tmp_path / "key"
     key.write_text("loopback-test")
     key.chmod(0o600)
     channel = str(uuid.uuid4())
     media = synth_ts.read_bytes()[:188 * 32000]
     done = threading.Event()
+    stopping = threading.Event()
+    opening = threading.Event()
     changed = threading.Event()
     primary_ready = threading.Event()
     guard = threading.Lock()
@@ -36,12 +39,25 @@ def test_automatic_failover(tmp_path, synth_ts):
     selected = 1
     chunk = 188 * 1361
     published = 0
+    log = tmp_path / "delaybuf.log"
 
     def start(source):
         with (tmp_path / str(source)).open("wb") as out:
             bridges.append(subprocess.Popen(
                 [sys.executable, str(RESERVOIR), f"{url}/{source}.ts", "test-agent"],
                 stdout=out, env=env))
+
+    def stop_channel():
+        # Keep the status API available until the worker confirms the stop.
+        stopping.set()
+        primary_ready.set()
+        for proc in bridges:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+        deadline = time.monotonic() + 4
+        while log.exists() and "stream wrapper exit" not in log.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -61,6 +77,12 @@ def test_automatic_failover(tmp_path, synth_ts):
                     peak = max(active, peak)
                     calls.append(self.path)
                 try:
+                    if self.path == "/2.ts" and stop_during_open:
+                        opening.set()
+                        done.wait(12)  # keep urlopen blocked until after the channel stops
+                        self.send_response(200)
+                        self.end_headers()
+                        return
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(media)
@@ -76,10 +98,15 @@ def test_automatic_failover(tmp_path, synth_ts):
             if self.path.startswith("/api/channels/channels/"):
                 self.reply(uuid=channel, streams=[
                     dict(id=i, m3u_account=1, url=f"{url}/{i}.ts") for i in (1, 2)])
+            elif self.path == f"/api/channels/streams/{selected}/":
+                self.reply(id=selected, m3u_account=1)
+            elif self.path == f"/api/m3u/accounts/1/profiles/{server.server_port}/":
+                self.reply(id=server.server_port, account={"id": 1}, is_active=True, max_streams=1)
             else:
                 assert self.path == "/proxy/ts/status/" + channel
                 self.reply(stream_id=selected, url=f"{url}/{selected}.ts", buffer_index=published,
-                           started_at=1, state="active", client_count=1)
+                           started_at=1, state="active", client_count=0 if stopping.is_set() else 1,
+                           m3u_profile_id=server.server_port)
 
         def do_POST(self):
             nonlocal selected, published
@@ -106,26 +133,48 @@ def test_automatic_failover(tmp_path, synth_ts):
                    RESV_API_PORT=str(server.server_port), RESV_API_KEY_FILE=str(key),
                    RESV_LOG_DIR=str(tmp_path), RESV_TARGET_S="30", RESV_DRY_EXIT_S="12")
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        contender = resv.ProfileGuard()
         try:
             start(1)
             deadline = time.monotonic() + 10
             while (tmp_path / "1").stat().st_size < chunk and time.monotonic() < deadline:
                 time.sleep(0.05)
             primary_ready.set()
-            assert changed.wait(12), (tmp_path / "delaybuf.log").read_text()
-            assert saved == [{"streams": [2, 1]}]
+            if stop_during_open:
+                assert opening.wait(12), log.read_text()
+                assert not saved
+                stop_channel()
+                assert "stream wrapper exit" in log.read_text()
+                # The bridge and FFmpeg are gone, but the provider still
+                # has the pending request. A new worker must wait for it.
+                time.sleep(0.1)
+                with pytest.raises(resv.ProfileUnavailable):
+                    contender.claim(server.server_port, 1)
+            else:
+                assert changed.wait(12), log.read_text()
+                assert saved == [{"streams": [2, 1]}]
+                deadline = time.monotonic() + 3
+                while not (tmp_path / "2").stat().st_size and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert (tmp_path / "2").stat().st_size > 0
             assert calls == ["/1.ts", "/2.ts"] and peak == 1
             assert published > 0 and len(bridges) == 2
-            deadline = time.monotonic() + 3
-            while not (tmp_path / "2").stat().st_size and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert (tmp_path / "2").stat().st_size > 0
-            assert (tmp_path / "delaybuf.log").read_text().count("prefill done") == 1
+            assert log.read_text().count("prefill done") == 1
         finally:
-            primary_ready.set()
-            for proc in bridges:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=5)
+            contender.close()
+            stop_channel()
             done.set()
             server.shutdown()
+        assert "stream wrapper exit" in log.read_text()
+        try:
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    contender.claim(server.server_port, 1)
+                    break
+                except resv.ProfileUnavailable:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            contender.close()

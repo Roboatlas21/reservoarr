@@ -1600,6 +1600,11 @@ class Upstream:
                     # handing the channel back to Dispatcharr.
                     if self.rotation:
                         r.close()
+            except ProfileUnavailable as exc:
+                # An admission failure says nothing about source quality. Do
+                # not rotate, reorder, or retry an unverified provider URL.
+                log(f"failover: {exc}, refusing upstream connection")
+                break
             except Exception as e:
                 log(f"upstream error {type(e).__name__}: {e}; retry in {self.retry_wait()}s")
             if self.stop.is_set():
@@ -1623,7 +1628,10 @@ class Upstream:
                     break
             if self.force.is_set():
                 continue                                             # intentional reconnect: flush + reconnect now, no backoff
-            time.sleep(self.retry_wait())
+            if self.rotation:
+                self.stop.wait(self.retry_wait())
+            else:
+                time.sleep(self.retry_wait())
             self.backoff = min(self.backoff * 2, 8)
         self.reservoir.close()
 
@@ -2314,7 +2322,8 @@ class Stream:
         return b"".join(p.tables[pid] for pid in (0, p.pmt_pid) if pid in p.tables)
 
     def run(self):
-        threading.Thread(target=self.upstream.run, daemon=True).start()
+        self.fetcher = threading.Thread(target=self.upstream.run, daemon=True)
+        self.fetcher.start()
 
         t0 = time.monotonic()
         self.reservoir.wait_prefill(PREFILL_BYTES, PREFILL_MAX_S)
@@ -2517,6 +2526,21 @@ class Dispatcharr:
     def status(self):
         return self.request("GET", f"/proxy/ts/status/{self.uuid}")
 
+    def profile_limit(self, source, profile):
+        # Ask for the configured cap, never the potentially stale usage count.
+        if type(source) is not int or source <= 0 or type(profile) is not int or profile <= 0:
+            raise ValueError("missing stream or provider profile")
+        stream = self.request("GET", f"/api/channels/streams/{source}/")
+        account = stream["m3u_account"]
+        if stream.get("id") != source or type(account) is not int or account <= 0:
+            raise ValueError("unknown provider account")
+        data = self.request("GET", f"/api/m3u/accounts/{account}/profiles/{profile}/")
+        limit = data["max_streams"]
+        if (data.get("id") != profile or data["account"]["id"] != account
+                or data.get("is_active") is not True or type(limit) is not int or limit < 0):
+            raise ValueError("unverified provider profile")
+        return limit
+
     def sources(self):
         data = self.request("GET", self.path + "?include_streams=true")
         entries = data["streams"]
@@ -2553,9 +2577,12 @@ class Rotation:
         self.attached = threading.Event()
         self.detached = threading.Event()
 
-    def matches(self, state, source):
-        return (state.get("started_at") == self.started and state.get("stream_id") == source
+    def active_session(self, state):
+        return (state.get("started_at") == self.started
                 and state.get("state") not in ("stopped", "stopping", "error", "offline"))
+
+    def matches(self, state, source):
+        return self.active_session(state) and state.get("stream_id") == source
 
     def advance(self, upstream):
         """After EOF, read failure or stall. A rejected candidate never counts as failed."""
@@ -2652,12 +2679,91 @@ class Rotation:
             log(f"failover: priority update failed ({type(exc).__name__}), keeping playback")
 
 
+class ProfileUnavailable(Exception):
+    """Stop this input without treating an admission failure as bad video."""
+
+
+class ProfileGuard:
+    """One Linux abstract socket per occupied M3U profile slot.
+
+    bind() is the atomic claim across channel workers. No Redis counter,
+    PID registry, stale file or expiry timer. A crash releases the socket.
+    """
+
+    def __init__(self):
+        self.sock = None
+        self.profile = self.slot = None
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = self.profile = self.slot = None
+
+    def claim(self, profile, limit):
+        if self.sock is not None and self.profile == profile and self.slot < limit:
+            return  # keep our slot across retries and same-profile failover
+        self.close()  # the old HTTP response is already closed
+        if limit == 0:
+            return  # Dispatcharr explicitly configured unlimited streams
+        for slot in range(limit):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            try:
+                sock.bind(f"\0reservoarr-m3u-{profile}-{slot}")
+            except OSError as exc:
+                sock.close()
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            self.sock, self.profile, self.slot = sock, profile, slot
+            return
+        raise ProfileUnavailable(f"provider profile {profile} is at its local limit ({limit})")
+
+    def admit(self, rotation, url):
+        try:
+            state = rotation.api.status()
+            if not rotation.matches(state, rotation.current) or state.get("url") != url:
+                raise ProfileUnavailable("stale channel assignment")
+            profile = state["m3u_profile_id"]
+            limit = rotation.api.profile_limit(rotation.current, profile)
+            # A stop can free Dispatcharr's counter just before the old
+            # worker finishes closing. Wait locally, without probing media.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    self.claim(profile, limit)
+                    break
+                except ProfileUnavailable:
+                    if time.monotonic() >= deadline or rotation.detached.wait(0.05):
+                        raise
+            # The slot belongs to the provider profile, not to a channel,
+            # input profile or a stream. Verify the assignment is still ours.
+            latest = rotation.api.status()
+            viewers = latest.get("client_count")
+            if (not rotation.matches(latest, rotation.current) or latest.get("url") != url
+                    or latest.get("m3u_profile_id") != profile or type(viewers) is not int or viewers <= 0):
+                raise ProfileUnavailable("channel stopped or changed during admission")
+        except ProfileUnavailable:
+            raise
+        except Exception as exc:
+            raise ProfileUnavailable(f"cannot verify provider capacity ({type(exc).__name__})") from exc
+
+
 class SwitchingUpstream(Upstream):
     """The only media reader. Keep unverified replacement bytes out of the reservoir."""
 
     probe = None
 
+    def run(self):
+        # The single fetcher owns the lease. A disposable bridge must never
+        # release it while the previous provider response is still open.
+        self.guard = ProfileGuard()
+        try:
+            super().run()
+        finally:
+            self.guard.close()
+
     def open_source(self, request):
+        self.guard.admit(self.rotation, self.url)
         if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
             raise ConnectionAbortedError("input command disconnected")
         # If every candidate failed, keep validating the last one on retry.
@@ -2768,7 +2874,8 @@ def relay_bridges(listener, link, reader, stream, rotation):
         while not stream.stop.is_set():
             if link is None:
                 rotation.detached.set()
-                if rotation.expected is None:
+                manual = rotation.expected is None
+                if manual:
                     # Release immediately on stop, including while the pipe
                     # is idle. A manual replacement can reuse this session.
                     rotation.attached.clear()
@@ -2778,8 +2885,21 @@ def relay_bridges(listener, link, reader, stream, rotation):
                         stream.upstream.force.set()
                         live = stream.upstream.response
                     abort_read(live)
-                    if not select.select([listener], [], [], 1.5)[0]:
-                        break
+                # Dispatcharr can stop during a switch, before launching
+                # the replacement command. Don't tie up the old slot for
+                # the entire attach timeout when the session is gone.
+                deadline = time.monotonic() + (1.5 if manual else 5)
+                while not select.select([listener], [], [], 0.2)[0]:
+                    if stream.stop.is_set() or time.monotonic() >= deadline:
+                        return
+                    try:
+                        state = rotation.api.status()
+                    except ApiFailure as exc:
+                        if exc.args[0] == 404:
+                            return
+                        raise
+                    if not state.get("client_count") or not rotation.active_session(state):
+                        return
                 link, url, ua = accept_bridge(listener)
                 state = rotation.api.status()
                 target = rotation.expected or state.get("stream_id")
@@ -2842,7 +2962,13 @@ def serve_channel(listener, channel):
         stream.run()
     finally:
         stream.shutdown()
+        listener.close()
+        rotation.attached.set()
         abort_read(stream.upstream.response)
+        # urlopen can still be waiting for headers, with no response for
+        # abort_read to close. Keep the slot until the fetcher closes that
+        # request or the opening timeout expires. The bridge can exit now.
+        stream.fetcher.join(timeout=FAILOVER_OPEN_S + 0.5)
 
 
 def run_dispatcharr_input():

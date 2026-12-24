@@ -30,6 +30,16 @@ RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 
 
 If the initial local API lookup fails, the worker ends without opening an untracked feed. Check access, profile placeholders and the log. To revert, select the ordinary input profile. Any stream order already saved stays in Dispatcharr and can be edited there.
 
+## Provider connection limits
+
+Automatic failover includes a second check of each Dispatcharr M3U provider profile's **Max Streams** setting. Give each distinct provider login its own profile and set its actual limit. With two logins set to one stream each, Dispatcharr can assign two different channels at once. Viewers sharing the same channel also share its provider stream. An explicit limit of zero means unlimited.
+
+Before opening a feed, the worker checks the assigned profile with the local API, claims one of its slots and verifies the channel is still active with the same session, stream, URL and profile. Linux grants each slot to one worker at a time using an abstract Unix socket. The worker keeps its slot across retries and switches on that profile. It closes the previous feed before changing profiles. The slot is freed on exit, including a crash.
+
+Stopping a channel while a backup is opening can leave a request waiting for response headers. The worker holds the slot while it finishes closing that request, bounded by the opening timeout plus half a second for cleanup. A new tune can wait up to one second for a busy slot. If the profile stays full or the worker cannot verify the assignment, it refuses that attempt. Dispatcharr handles retries and chooses the login. A rejected attempt does not demote the feed.
+
+The guard only covers workers using this mode in the same Linux network namespace (normally one container). Separate profiles using the same credentials, other containers and clients bypassing this mode can still exceed a login's real limit.
+
 ## What happens on failure
 
 The input command attaches to a single worker for that channel through a local Unix socket. Only the worker fetches media. It owns the reservoir and FFmpeg process. When a feed closes or a read fails, it releases the old response before asking Dispatcharr for an alternative. A silent feed can also trigger a switch when the watchdog conditions above are met. Filling the reservoir to its memory limit is intentional backpressure.
@@ -50,8 +60,8 @@ A previously failed source remains available at the back of the list. The worker
 
 ## Limits and validation
 
-- One fetcher closes before reopening and leaves a brief gap on switches. A remote provider may still count a closed session for longer. A second viewer using a separate active channel consumes its own allocation.
+- Switching leaves a brief gap between provider connections. A remote provider may still count a closed session for longer.
 - The tested API publishes fixed 255,868-byte chunks. The worker rejects incompatible reported sizes and impossible tail offsets. Deployments with different chunk boundaries or missing status fields need separate verification.
-- The API has no atomic operation combining switch, session check and reorder. A stop or edit that races a request already in flight can still win or be overwritten. In an isolated simultaneous stop/switch test, Dispatcharr briefly reinitialized a stopped channel and its slot count went negative. The worker checks the active source and viewer count before requesting a switch. It never edits Dispatcharr's Redis accounting.
+- The API has no atomic operation combining switch, session check and reorder. A stop or edit that races a request already in flight can still win or be overwritten. In an isolated simultaneous stop/switch test, Dispatcharr briefly reinitialized a stopped channel and its slot count went negative. The local guard enforces the configured limit independently of that count. It never edits Dispatcharr's Redis accounting.
 - A buffer target is not guaranteed available playback. A long outage, short initial burst, different encoding, program delay or missing keyframe can still cause a pause or a visible transition. The worker writes diagnostics to the log file. Its FFmpeg stderr is separate from the short-lived input command.
-- Run `pytest tests/unit/test_failover.py tests/unit/test_plugin.py` for policy tests. After building the synthetic fixtures, run `pytest tests/e2e/test_failover.py` for process replacement with a local API double. Isolated testing also used a real Dispatcharr instance with synthetic H.264/AAC streams. It did not involve a live subscription, Jellyfin or TiviMate.
+- Run `pytest tests/unit/test_failover.py tests/unit/test_profile_guard.py tests/unit/test_plugin.py` for policy and slot tests. After building the synthetic fixtures, run `pytest tests/e2e/test_failover.py` for process replacement with a local API double. Isolated testing also used a real Dispatcharr instance with synthetic H.264/AAC streams and two one-stream profiles. It did not involve a live subscription, Jellyfin or TiviMate.
