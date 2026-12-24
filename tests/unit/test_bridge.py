@@ -65,6 +65,32 @@ def test_switch_after_partial_read(resv, read_size):
             assert pipe.send(data) == len(data)
             assert stream.read(read_size) == data[:read_size]
         assert pipe.unread() == data[read_size // 188 * 188:]
+        assert pipe.unread(reconnect=True)[pipe.prefix:] == data[read_size:]
+
+
+def test_repeated_reconnect_keeps_exact_partial_packet(resv):
+    packet = bytearray(ts(256, 0))
+    pending = packet
+    prefix = 0
+    with ExitStack() as stack:
+        for count in (7, 0, 93, 88):
+            left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            stack.enter_context(left)
+            stack.enter_context(right)
+            reader, writer = os.pipe()
+            with os.fdopen(writer, "wb") as output:
+                socket.send_fds(right, [b"P"], [output.fileno()])
+            pipe = resv.RelayPipe(left, False)
+            stack.callback(pipe.close)
+            assert right.recv(10) == b"P"
+            pipe.prefix = prefix
+            with os.fdopen(reader, "rb", buffering=0) as stream:
+                assert pipe.send(pending) == 188
+                assert stream.read(count) == packet[prefix:prefix + count]
+            pending = pipe.unread(reconnect=True)
+            prefix += count
+            assert pipe.prefix == prefix % 188
+        assert not pending
 
 
 def test_pipe_validation(resv):

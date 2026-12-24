@@ -2974,6 +2974,7 @@ class RelayPipe:
     def __init__(self, link, switching):
         self.cache = bytearray()
         self.sent = 0
+        self.prefix = 0
         self.seen = set() if switching else None
         link.send(b"P")
         if not select.select([link], [], [], 2)[0]:
@@ -3001,30 +3002,35 @@ class RelayPipe:
             protect_switch(pending, self.seen)
         # Linux PIPE_BUF is 4096. This write is atomic or returns EAGAIN.
         size = min(16, len(pending) // 188) * 188
-        sent = os.write(self.fd, pending[:size])
-        if sent != size:
+        sent = os.write(self.fd, pending[self.prefix:size])
+        if sent != size - self.prefix:
             raise OSError("incomplete pipe write")
-        self.cache.extend(pending[:sent])
-        self.sent += sent
+        self.prefix = 0
+        self.cache.extend(pending[:size])
+        self.sent += size
         # The last read can cross the first block boundary. Dispatcharr
         # marks that entire read before flushing (up to 8 KiB extra).
         if self.sent >= 188 * 1361 + 8192:
             self.seen = None
         if len(self.cache) > self.capacity + 65536:
             del self.cache[:-self.capacity - 187]
-        return sent
+        return size
 
-    def unread(self):
+    def unread(self, *, reconnect=False):
         poll = select.poll()
         poll.register(self.fd, 0)
         if not any(mask & select.POLLERR for _, mask in poll.poll(250)):
             raise ValueError("old input pipe still has a reader")
         queued, = struct.unpack("i", fcntl.ioctl(self.fd, termios.FIONREAD, bytes(4)))
-        # Dispatcharr flushes complete packets only. If its last read ended
-        # mid-packet, replay that packet from its sync byte.
+        # Keep pending packet-aligned. A URL change discards the partial
+        # packet, but a reconnect retains its prefix in Dispatcharr.
         missing = ((queued + 187) // 188) * 188
         if queued < 0 or missing > len(self.cache):
             raise ValueError("unconfirmed pipe offset")
+        if not reconnect:
+            self.prefix = 0
+        elif self.sent:
+            self.prefix = missing - queued
         return self.cache[-missing:] if missing else b""
 
 
@@ -3150,12 +3156,17 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 target = rotation.expected or state.get("stream_id")
                 if not target or not rotation.matches(state, target) or state["url"] != url:
                     raise ValueError("unexpected source or new session")
+                reconnect = url == stream.upstream.url
                 if pipe is not None:
-                    tail = pipe.unread()
+                    tail = pipe.unread(reconnect=reconnect)
+                    prefix = pipe.prefix
                     pipe.close()
                     pipe = None
-                    pipe = RelayPipe(link, target != rotation.current)
+                    pipe = RelayPipe(link, not reconnect)
+                    pipe.prefix = prefix
                 else:
+                    if reconnect:
+                        raise ValueError("unknown retained offset on legacy reconnect")
                     tail = history.rewind(state, rotation.origin)
                 pending[:0] = tail
                 if stream.diagnostics is not None:
