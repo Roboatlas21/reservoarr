@@ -3007,10 +3007,8 @@ class RelayPipe:
         self.prefix = 0
         self.cache.extend(pending[:size])
         self.sent += size
-        # The last read can cross the first block boundary. Dispatcharr
-        # marks that entire read before flushing (up to 8 KiB extra).
-        if self.sent >= 188 * 1361 + 8192:
-            self.seen = None
+        # Dispatcharr's block size is configurable. Track each PID once
+        # for the life of this bridge so a late track keeps its payload.
         if len(self.cache) > self.capacity + 65536:
             del self.cache[:-self.capacity - 187]
         return size
@@ -3159,10 +3157,13 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 if pipe is not None:
                     tail = pipe.unread(reconnect=reconnect)
                     prefix = pipe.prefix
+                    seen = pipe.seen
                     pipe.close()
                     pipe = None
                     pipe = RelayPipe(link, not reconnect)
                     pipe.prefix = prefix
+                    if reconnect:
+                        pipe.seen = seen
                 else:
                     if reconnect:
                         raise ValueError("unknown retained offset on legacy reconnect")

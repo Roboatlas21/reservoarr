@@ -108,6 +108,14 @@ def test_pipe_validation(resv):
         data = bytearray(ts(256, 9))
         assert pipe.send(data) == 376
         assert os.read(reader, 376)[188:] == ts(256, 9)
+        # A large video PES can delay the first audio packet past 256 KiB.
+        for _ in range(100):
+            video = bytearray(ts(256, 10) * 16)
+            assert pipe.send(video) == len(video)
+            assert os.read(reader, len(video)) == video
+        audio = bytearray(ts(257, 1))
+        assert pipe.send(audio) == 376
+        assert os.read(reader, 376)[188:] == ts(257, 1)
 
 
 @pytest.fixture
