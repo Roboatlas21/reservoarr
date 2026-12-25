@@ -113,6 +113,7 @@ def test_manual_source_change_is_not_a_failure(case, when):
     assert rotation.advance(upstream)
     assert not upstream.stop.is_set()
     assert upstream.url == "manual"
+    assert rotation.needs_probe
     rotation.confirmed()
     api.switch.assert_not_called()
     api.save.assert_not_called()

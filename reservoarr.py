@@ -2668,6 +2668,7 @@ class Rotation:
         self.external = False
         self.handoff_lock = threading.Lock()
         self.recovery_started = None
+        self.needs_probe = False
         self.attached = threading.Event()
         self.detached = threading.Event()
 
@@ -2773,7 +2774,10 @@ class Rotation:
         if not self.attached.wait(5) or not self.replacement or upstream.stop.is_set():
             upstream.stop.set()
             return False
-        self.current, upstream.url, upstream.ua = self.replacement
+        target, url, ua = self.replacement
+        if target != self.current or url != upstream.url:
+            self.needs_probe = True
+        self.current, upstream.url, upstream.ua = target, url, ua
         self.external = False
         log(f"failover: selected stream {self.current}, retaining buffered media")
         # Allow a just-closed TCP connection to drain. The provider can
@@ -2918,7 +2922,7 @@ class SwitchingUpstream(Upstream):
         if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
             raise AssignmentChanged("input command disconnected")
         # If every candidate failed, keep validating the last one on retry.
-        self.probe = TsParser() if self.rotation.failed or self.probe is not None else None
+        self.probe = TsParser() if self.rotation.needs_probe or self.probe is not None else None
         self.pending = bytearray()
         try:
             response = urllib.request.urlopen(request, timeout=FAILOVER_OPEN_S)
@@ -2948,9 +2952,13 @@ class SwitchingUpstream(Upstream):
                     and self.parser.service_id != self.probe.service_id
                     and (self.parser.video.pid != self.probe.video.pid
                          or self.parser.audio.pid != self.probe.audio.pid)):
+                if not self.rotation.failed:
+                    # A manual selection needs a fresh remux, not a demotion.
+                    self.stop.set()
                 raise ValueError("backup changes both service and track IDs")
             data, self.pending, self.probe = bytes(self.pending), bytearray(), None
             super().pass_on(data)
+            self.rotation.needs_probe = False
             self.rotation.confirmed()
         else:
             super().pass_on(data)
@@ -3354,6 +3362,9 @@ def run_dispatcharr_input():
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
             try:
                 data = start_bridge(link, address, channel)
+                if not data and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
             except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
                 if time.monotonic() >= deadline:
                     raise
