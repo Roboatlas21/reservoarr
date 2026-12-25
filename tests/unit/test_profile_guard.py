@@ -135,6 +135,16 @@ def test_stale_assignment_is_refused_before_media(resv, guards, profile, change)
         guards[0].admit(resv.Rotation(api, state), state["url"])
 
 
+def test_first_client_registers_after_input_starts(resv, guards, profile):
+    state = dict(started_at=1, buffer_index=0, stream_id=7, m3u_profile_id=profile,
+                 url="http://test", client_count=0, state="connecting")
+    api = Mock()
+    api.status.side_effect = [state, state, dict(state, client_count=1)]
+    api.profile_limit.return_value = 1
+    guards[0].admit(resv.Rotation(api, state), state["url"])
+    assert api.status.call_count == 3
+
+
 @pytest.mark.parametrize("unavailable", ["busy", "unknown", "socket_error"])
 def test_refusal_does_not_fetch_rotate_or_reorder(resv, stream, guards, profile, monkeypatch, unavailable):
     state = dict(started_at=1, buffer_index=0, stream_id=7, m3u_profile_id=profile,

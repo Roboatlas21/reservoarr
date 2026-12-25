@@ -2330,8 +2330,13 @@ class Stream:
         Junk that no PCR ever came out of does not count as delivered either."""
         if DRY_EXIT_S <= 0 or self.parser.cum_pcr <= 0 or self.upstream.last_arrival is None:
             return None
-        silent = time.monotonic() - self.upstream.last_arrival
-        return silent if silent >= max(DRY_EXIT_S, 2 * self.parser.chunk_s()) else None
+        now = time.monotonic()
+        silent = now - self.upstream.last_arrival
+        if silent < max(DRY_EXIT_S, 2 * self.parser.chunk_s()):
+            return None
+        if self.upstream.rotation and self.upstream.recovering(now):
+            return None
+        return silent
 
     def watch_ffmpeg(self, ff):
         """Relay ffmpeg's stderr until it closes, i.e. until ffmpeg is gone. If
@@ -2822,8 +2827,18 @@ class ProfileGuard:
                         raise
             # The slot belongs to the provider profile, not to a channel,
             # input profile or a stream. Verify the assignment is still ours.
-            latest = rotation.api.status()
-            viewers = latest.get("client_count")
+            # Dispatcharr starts the manager thread before registering the
+            # first client. Only wait for an initial, still-connecting tune.
+            deadline = time.monotonic() + 1
+            while True:
+                latest = rotation.api.status()
+                viewers = latest.get("client_count")
+                if (type(viewers) is not int or viewers != 0 or state.get("client_count") != 0
+                        or latest.get("state") not in ("connecting", "initializing")
+                        or not rotation.matches(latest, rotation.current) or latest.get("url") != url
+                        or latest.get("m3u_profile_id") != profile or time.monotonic() >= deadline
+                        or rotation.detached.wait(0.05)):
+                    break
             if (not rotation.matches(latest, rotation.current) or latest.get("url") != url
                     or latest.get("m3u_profile_id") != profile or type(viewers) is not int or viewers <= 0):
                 raise ProfileUnavailable("channel stopped or changed during admission")
@@ -2837,6 +2852,17 @@ class SwitchingUpstream(Upstream):
     """The only media reader. Keep unverified replacement bytes out of the reservoir."""
 
     probe = None
+
+    def recovering(self, now):
+        """Give a silent feed's first handoff time to finish, once per gap."""
+        silence = now - self.last_arrival
+        # A dry pump can wake just before the watchdog's next 250 ms tick.
+        if self.response is not None and self.stalled(now) and silence < FAILOVER_MIN_S + 1:
+            return True
+        # The switch can take 16s, attachment 5s and opening the backup
+        # another FAILOVER_OPEN_S. A new retry must not restart this clock.
+        return (silence < FAILOVER_MIN_S + 16 + 5 + FAILOVER_OPEN_S + 1
+                and (self.force.is_set() or self.rotation.failed))
 
     def run(self):
         # The single fetcher owns the lease. A disposable bridge must never

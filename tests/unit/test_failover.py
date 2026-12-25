@@ -229,3 +229,33 @@ def test_reader_waiting_for_space_is_not_a_stall(resv, stream, monkeypatch):
     up.processing = False
     assert not up.stalled(41)
     assert up.stalled(65)
+
+
+def test_dry_exit_allows_bounded_silent_feed_switch(resv, stream, case, monkeypatch):
+    rotation, _, api, _ = case
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    stream.upstream = up
+    up.rotation = rotation
+    up.opened = up.last_arrival = 10
+    up.cushion = (0, 0)
+    up.response = Mock()
+    stream.parser.cum_pcr = 10
+    monkeypatch.setattr(resv, "DRY_EXIT_S", 12)
+    monkeypatch.setattr(resv.time, "monotonic", lambda: 22)
+    assert up.stalled(22)
+    assert stream.dry_exit_due() is None
+    up.force.set()
+    up.response = None
+    assert stream.dry_exit_due() is None
+    monkeypatch.setattr(up.stop, "wait", Mock(return_value=False))
+    assert rotation.advance(up)
+    up.force.clear()
+    monkeypatch.setattr(resv.time, "monotonic", lambda: 26)
+    assert stream.dry_exit_due() is None
+    monkeypatch.setattr(resv.time, "monotonic", lambda: 60)
+    assert stream.dry_exit_due() == 50
+    rotation.failed.clear()
+    api.sources.return_value = ([2], {2: up.url})
+    assert not rotation.advance(up)
+    monkeypatch.setattr(resv.time, "monotonic", lambda: 26)
+    assert stream.dry_exit_due() == 16
