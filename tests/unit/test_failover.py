@@ -127,6 +127,30 @@ def test_shutdown_or_changed_owner_cancels_switch(case, change):
     api.switch.assert_not_called()
 
 
+def test_manual_switch_during_admission_keeps_fetcher(resv, stream, case, monkeypatch):
+    rotation, _, api, state = case
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    up.rotation = rotation
+    calls = []
+
+    def admit(*args):
+        calls.append(up.url)
+        if len(calls) == 1:
+            state["stream_id"] = 2
+            rotation.external = True
+            rotation.replacement = 2, "http://replacement", "ua"
+            rotation.attached.set()
+            raise resv.AssignmentChanged("changed")
+        raise resv.ProfileUnavailable("full")
+
+    monkeypatch.setattr(resv.ProfileGuard, "admit", admit)
+    monkeypatch.setattr(up.stop, "wait", Mock(return_value=False))
+    up.run()
+    assert calls == ["http://offline", "http://replacement"]
+    api.switch.assert_not_called()
+    api.save.assert_not_called()
+
+
 def test_lost_switch_reply_never_reopens_old_url(case):
     rotation, upstream, api, _ = case
     api.switch.side_effect = TimeoutError
@@ -237,6 +261,7 @@ def test_dry_exit_allows_bounded_silent_feed_switch(resv, stream, case, monkeypa
     stream.upstream = up
     up.rotation = rotation
     up.opened = up.last_arrival = 10
+    stream.reservoir.last_ingest = 10
     up.cushion = (0, 0)
     up.response = Mock()
     stream.parser.cum_pcr = 10
@@ -253,6 +278,7 @@ def test_dry_exit_allows_bounded_silent_feed_switch(resv, stream, case, monkeypa
     monkeypatch.setattr(resv.time, "monotonic", lambda: 26)
     assert stream.dry_exit_due() is None
     monkeypatch.setattr(resv.time, "monotonic", lambda: 60)
+    up.last_arrival = 59  # Rejected bytes never entered the reservoir.
     assert stream.dry_exit_due() == 50
     rotation.failed.clear()
     api.sources.return_value = ([2], {2: up.url})

@@ -1105,6 +1105,7 @@ class Reservoir:
         self.chunks = deque()
         self.bytes = 0
         self.in_total = 0
+        self.last_ingest = None
         self.eof = False                                              # the fetcher has ended; nothing more will arrive
         self.in_marks = deque()                                       # (monotonic ts, in_total) samples
         self.dry_since = None                                         # when the release emptied it, None while it holds data
@@ -1128,7 +1129,8 @@ class Reservoir:
             self.chunks.append(piece)
             self.bytes += len(piece)
             self.in_total += len(piece)
-            self.in_marks.append((time.monotonic(), self.in_total))
+            self.last_ingest = time.monotonic()
+            self.in_marks.append((self.last_ingest, self.in_total))
             self.cond.notify_all()
 
     def take(self, timeout):
@@ -1610,6 +1612,12 @@ class Upstream:
                     # handing the channel back to Dispatcharr.
                     if self.rotation:
                         r.close()
+            except AssignmentChanged as exc:
+                # The relay can still be waiting for the manual replacement.
+                if self.rotation.resume_manual(self):
+                    continue
+                log(f"failover: {exc}, refusing upstream connection")
+                break
             except ProfileUnavailable as exc:
                 # An admission failure says nothing about source quality. Do
                 # not rotate, reorder, or retry an unverified provider URL.
@@ -2339,10 +2347,13 @@ class Stream:
         if DRY_EXIT_S <= 0 or self.parser.cum_pcr <= 0 or self.upstream.last_arrival is None:
             return None
         now = time.monotonic()
-        silent = now - self.upstream.last_arrival
+        last = self.reservoir.last_ingest if self.upstream.rotation else self.upstream.last_arrival
+        if last is None:
+            return None
+        silent = now - last
         if silent < max(DRY_EXIT_S, 2 * self.parser.chunk_s()):
             return None
-        if self.upstream.rotation and self.upstream.recovering(now):
+        if self.upstream.rotation and self.upstream.recovering(now, silent):
             return None
         return silent
 
@@ -2673,6 +2684,14 @@ class Rotation:
             raise
         return bool(state.get("client_count")) and self.active_session(state)
 
+    def resume_manual(self, upstream):
+        deadline = time.monotonic() + 1.5
+        while not self.external and not upstream.stop.is_set():
+            if time.monotonic() >= deadline:
+                return False
+            upstream.stop.wait(0.05)
+        return self.external and not upstream.stop.is_set() and self.advance(upstream)
+
     def advance(self, upstream):
         """After EOF, read failure or stall. A rejected candidate never counts as failed."""
         try:
@@ -2781,6 +2800,10 @@ class ProfileUnavailable(Exception):
     """Stop this input without treating an admission failure as bad video."""
 
 
+class AssignmentChanged(ProfileUnavailable):
+    """A manual handoff may have invalidated the previous assignment."""
+
+
 class ProfileGuard:
     """One Linux abstract socket per occupied M3U profile slot.
 
@@ -2820,7 +2843,7 @@ class ProfileGuard:
         try:
             state = rotation.api.status()
             if not rotation.matches(state, rotation.current) or state.get("url") != url:
-                raise ProfileUnavailable("stale channel assignment")
+                raise AssignmentChanged("stale channel assignment")
             profile = state["m3u_profile_id"]
             limit = rotation.api.profile_limit(rotation.current, profile)
             # A stop can free Dispatcharr's counter just before the old
@@ -2831,7 +2854,9 @@ class ProfileGuard:
                     self.claim(profile, limit)
                     break
                 except ProfileUnavailable:
-                    if time.monotonic() >= deadline or rotation.detached.wait(0.05):
+                    if rotation.detached.wait(0.05):
+                        raise AssignmentChanged("input detached during admission") from None
+                    if time.monotonic() >= deadline:
                         raise
             # The slot belongs to the provider profile, not to a channel,
             # input profile or a stream. Verify the assignment is still ours.
@@ -2849,7 +2874,7 @@ class ProfileGuard:
                     break
             if (not rotation.matches(latest, rotation.current) or latest.get("url") != url
                     or latest.get("m3u_profile_id") != profile or type(viewers) is not int or viewers <= 0):
-                raise ProfileUnavailable("channel stopped or changed during admission")
+                raise AssignmentChanged("channel stopped or changed during admission")
         except ProfileUnavailable:
             raise
         except Exception as exc:
@@ -2861,9 +2886,8 @@ class SwitchingUpstream(Upstream):
 
     probe = None
 
-    def recovering(self, now):
+    def recovering(self, now, silence):
         """Give a silent feed's first handoff time to finish, once per gap."""
-        silence = now - self.last_arrival
         # A dry pump can wake just before the watchdog's next 250 ms tick.
         if self.response is not None and self.stalled(now) and silence < FAILOVER_MIN_S + 1:
             return True
@@ -2884,7 +2908,7 @@ class SwitchingUpstream(Upstream):
     def open_source(self, request):
         self.guard.admit(self.rotation, self.url)
         if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
-            raise ConnectionAbortedError("input command disconnected")
+            raise AssignmentChanged("input command disconnected")
         # If every candidate failed, keep validating the last one on retry.
         self.probe = TsParser() if self.rotation.failed or self.probe is not None else None
         self.pending = bytearray()
@@ -3244,6 +3268,7 @@ def relay_bridges(listener, link, reader, stream, rotation):
     except Exception as exc:
         log(f"failover: stopped unsafe handoff ({type(exc).__name__})")
     finally:
+        listener.close()
         stream.shutdown()
         rotation.attached.set()
         abort_read(stream.upstream.response)
@@ -3303,6 +3328,31 @@ def run_dispatcharr_input():
                 log(f"failover: worker error ({type(exc).__name__}), check local API access and key file")
         return
     address = f"\0reservoarr-{os.geteuid()}-{channel}"
+    # An old worker may close its listener between bind and connect. Only
+    # retry before the first control message or media packet was received.
+    deadline = time.monotonic() + 0.5
+    while True:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
+            try:
+                data = start_bridge(link, address, channel)
+            except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+                continue
+            while data:
+                if data == b"P":
+                    socket.send_fds(link, [b"P"], [sys.stdout.fileno()])
+                elif data.startswith(b"D"):
+                    write_stderr(data[1:].decode("utf-8", "replace"))
+                else:
+                    write_all(sys.stdout.buffer, data)
+                    sys.stdout.buffer.flush()
+                data = link.recv(65536)
+            return
+
+
+def start_bridge(link, address, channel):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         try:
             listener.bind(address)
@@ -3316,19 +3366,10 @@ def run_dispatcharr_input():
             subprocess.Popen([sys.executable, os.path.abspath(__file__), f"channel-{channel}"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env=dict(os.environ, _RESV_LISTENER=str(fd)), pass_fds=(fd,), start_new_session=True)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
-        link.connect(address)
-        check_peer(link)
-        link.sendall(json.dumps([URL, UA]).encode())
-        while data := link.recv(65536):
-            if data == b"P":  # control message, never a whole TS packet
-                socket.send_fds(link, [b"P"], [sys.stdout.fileno()])
-                continue
-            if data.startswith(b"D"):
-                write_stderr(data[1:].decode("utf-8", "replace"))
-                continue
-            write_all(sys.stdout.buffer, data)
-            sys.stdout.buffer.flush()
+    link.connect(address)
+    check_peer(link)
+    link.sendall(json.dumps([URL, UA]).encode())
+    return link.recv(65536)
 
 
 def main():

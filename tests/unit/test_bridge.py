@@ -149,6 +149,15 @@ def rotation(resv):
     return rotation
 
 
+def test_retry_only_before_first_bridge_message(resv, monkeypatch):
+    monkeypatch.setenv("RESV_CHANNEL_ID", "123")
+    start = Mock(side_effect=[ConnectionRefusedError(), b"Dhello\n"])
+    monkeypatch.setattr(resv, "start_bridge", start)
+    with pytest.raises(OSError):
+        resv.run_dispatcharr_input()
+    assert start.call_count == 2
+
+
 def test_rejected_and_idle_peers_do_not_block_startup(resv, bridges, monkeypatch):
     listener, connect = bridges
     check = resv.check_peer
