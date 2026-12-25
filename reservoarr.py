@@ -2355,7 +2355,7 @@ class Stream:
         silent = now - last
         if silent < max(DRY_EXIT_S, 2 * self.parser.chunk_s()):
             return None
-        if self.upstream.rotation and self.upstream.recovering(now, silent):
+        if self.upstream.rotation and self.upstream.recovering(now):
             return None
         return silent
 
@@ -2425,7 +2425,7 @@ class Stream:
             relay.start()
         elif offset is not None:
             log(f"output timestamps start on the wall clock (offset {offset:.3f}s)")
-        if STALL_S > 0:
+        if STALL_S > 0 or self.upstream.rotation:
             threading.Thread(target=self.upstream.stall_watchdog, daemon=True).start()
         if DECODE_MONITOR:
             # Reconnect seams and flushes break the decode too: the would-fire
@@ -2667,6 +2667,7 @@ class Rotation:
         self.expected = self.replacement = None
         self.external = False
         self.handoff_lock = threading.Lock()
+        self.recovery_started = None
         self.attached = threading.Event()
         self.detached = threading.Event()
 
@@ -2696,6 +2697,8 @@ class Rotation:
 
     def advance(self, upstream):
         """After EOF, read failure or stall. A rejected candidate never counts as failed."""
+        if self.recovery_started is None:
+            self.recovery_started = time.monotonic()
         try:
             if not self.external and self._advance(upstream):
                 return True
@@ -2888,14 +2891,17 @@ class SwitchingUpstream(Upstream):
 
     probe = None
 
-    def recovering(self, now, silence):
+    def recovering(self, now):
         """Give a silent feed's first handoff time to finish, once per gap."""
+        start = self.rotation.recovery_started
         # A dry pump can wake just before the watchdog's next 250 ms tick.
-        if self.response is not None and self.stalled(now) and silence < FAILOVER_MIN_S + 1:
+        if start is None and self.response is not None and self.stalled(now):
             return True
-        # The switch can take 16s, attachment 5s and opening the backup
-        # another FAILOVER_OPEN_S. A new retry must not restart this clock.
-        return (silence < FAILOVER_MIN_S + 16 + 5 + FAILOVER_OPEN_S + 1
+        if start is None:
+            return self.force.is_set()
+        # Allow the switch, attachment, admission, opening and validation.
+        # Rejected reads and subsequent retries cannot extend this deadline.
+        return (now - start < 16 + 5 + 2 + 2 * FAILOVER_OPEN_S + 1
                 and (self.force.is_set() or self.rotation.failed))
 
     def run(self):
@@ -2949,6 +2955,10 @@ class SwitchingUpstream(Upstream):
         else:
             super().pass_on(data)
 
+    def ingest(self, data):
+        super().ingest(data)
+        self.rotation.recovery_started = None
+
     def stalled(self, now):
         # A take() can free space before the fetcher wakes and updates its
         # arrival time. Wait until the entire read has been handed off.
@@ -2959,7 +2969,7 @@ class SwitchingUpstream(Upstream):
         low = (sample is not None and sample[0] <= FAILOVER_RESERVE_S
                and sample[1] == self.reservoir.in_total)
         return ((self.probe is not None and now - self.opened >= FAILOVER_OPEN_S)
-                or gap >= STALL_S or (gap >= FAILOVER_MIN_S and low))
+                or (STALL_S > 0 and (gap >= STALL_S or (gap >= FAILOVER_MIN_S and low))))
 
     def stall_watchdog(self):
         while not self.stop.wait(0.25):

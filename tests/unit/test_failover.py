@@ -256,6 +256,16 @@ def test_low_reserve_uses_silence_and_media_time(resv, stream):
     assert up.stalled(58)  # bytes without a usable video start
 
 
+def test_validation_deadline_survives_disabled_stall_watchdog(resv, stream, monkeypatch):
+    monkeypatch.setattr(resv, "STALL_S", 0)
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    up.opened = up.last_arrival = 10
+    up.cushion = (0, 0)
+    assert not up.stalled(60)
+    up.probe = resv.TsParser()
+    assert up.stalled(18)
+
+
 def test_reader_waiting_for_space_is_not_a_stall(resv, stream, monkeypatch):
     up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
     up.opened = 10
@@ -297,7 +307,10 @@ def test_dry_exit_allows_bounded_silent_feed_switch(resv, stream, case, monkeypa
     assert stream.dry_exit_due() is None
     monkeypatch.setattr(resv.time, "monotonic", lambda: 60)
     up.last_arrival = 59  # Rejected bytes never entered the reservoir.
-    assert stream.dry_exit_due() == 50
+    assert stream.dry_exit_due() is None
+    assert rotation.advance(up)
+    monkeypatch.setattr(resv.time, "monotonic", lambda: 63)
+    assert stream.dry_exit_due() == 53
     rotation.failed.clear()
     api.sources.return_value = ([2], {2: up.url})
     assert not rotation.advance(up)
