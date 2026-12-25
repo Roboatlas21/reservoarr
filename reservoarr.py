@@ -611,6 +611,18 @@ def carries_audio(stream_type, buf_, start, end):
     return False
 
 
+def component_tag(section, start, end):
+    """DVB stream_identifier_descriptor, used by FFmpeg before PMT position."""
+    while start + 2 <= end:
+        length = section[start + 1]
+        if start + 2 + length > end:
+            break
+        if section[start] == 0x52 and length:
+            return section[start + 2]
+        start += 2 + length
+    return None
+
+
 class TrackHoles:
     def __init__(self):
         self.pid = None
@@ -697,6 +709,7 @@ class TsParser:
         self.pmt_pid = None
         self.service_id = None
         self.track_positions = (None, None)
+        self.component_tags = (None, None)
         self.program = None                                           # our program_number, where programs share the PMT PID
         self.pmt_pcr_pid = None                                       # PCR_PID the PMT names, None for none (0x1FFF)
         self.first_rap = None                                         # stream offset of the first video random-access packet
@@ -1000,6 +1013,7 @@ class TsParser:
         j = 12 + ((section[10] & 0x0F) << 8 | section[11])
         video = audio = None
         video_pos = audio_pos = None
+        video_tag = audio_tag = None
         position = 0
         while j + 5 <= stop:
             pid = (section[j + 1] & 0x1F) << 8 | section[j + 2]
@@ -1007,14 +1021,17 @@ class TsParser:
             if video is None and section[j] in VIDEO_STREAM_TYPES:
                 video = pid
                 video_pos = position
+                video_tag = component_tag(section, j + 5, min(j + 5 + info, stop))
                 self.video_type = section[j]
             elif audio is None and carries_audio(section[j], section, j + 5, min(j + 5 + info, stop)):
                 audio = pid
                 audio_pos = position
+                audio_tag = component_tag(section, j + 5, min(j + 5 + info, stop))
             position += 1
             j += 5 + info
         with self.holes_lock:
             self.track_positions = video_pos, audio_pos
+            self.component_tags = video_tag, audio_tag
             self.video.adopt(video)
             self.audio.adopt(audio)
         return True
@@ -2991,7 +3008,9 @@ class SwitchingUpstream(Upstream):
                             or self.parser.audio.pid != self.probe.audio.pid)
             changed_service = (self.parser.service_id is not None and self.probe.service_id is not None
                                and self.parser.service_id != self.probe.service_id)
-            if changed_pids and (changed_service or self.parser.track_positions != self.probe.track_positions):
+            changed_layout = (self.parser.track_positions != self.probe.track_positions
+                              or self.parser.component_tags != self.probe.component_tags)
+            if changed_pids and (changed_service or changed_layout):
                 if not self.rotation.failed:
                     # A manual selection needs a fresh remux, not a demotion.
                     self.stop.set()

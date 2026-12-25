@@ -271,19 +271,22 @@ def test_unusable_replacement_never_enters_reservoir(resv, stream):
     up.rotation.confirmed.assert_not_called()
 
 
-@pytest.mark.parametrize("service,video,audio,positions", [
-    (2, 512, 513, (0, 1)), (2, 256, 513, (0, 1)), (2, 512, 257, (0, 1)), (1, 512, 513, (1, 0)),
+@pytest.mark.parametrize("service,video,audio,positions,tags", [
+    (2, 512, 513, (0, 1), (1, 2)), (2, 256, 513, (0, 1), (1, 2)), (2, 512, 257, (0, 1), (1, 2)),
+    (1, 512, 513, (1, 0), (1, 2)), (1, 512, 513, (0, 1), (3, 4)),
 ])
-def test_reject_unmapped_backup_before_promotion(resv, stream, service, video, audio, positions):
+def test_reject_unmapped_backup_before_promotion(resv, stream, service, video, audio, positions, tags):
     up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
     up.rotation = Mock()
     up.pending = bytearray()
     up.parser.service_id = 1
     up.parser.track_positions = (0, 1)
+    up.parser.component_tags = (1, 2)
     up.parser.video.pid, up.parser.audio.pid = 256, 257
     up.probe = resv.TsParser()
     up.probe.service_id = service
     up.probe.track_positions = positions
+    up.probe.component_tags = tags
     up.probe.video.pid, up.probe.audio.pid = video, audio
     up.probe.first_rap = 0
     up.probe.cum_pcr = 1
