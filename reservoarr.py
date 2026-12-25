@@ -696,6 +696,7 @@ class TsParser:
         self.cush_marks = deque()                                     # (fed, cum_pcr, pace_s or None), popped as released
         self.pmt_pid = None
         self.service_id = None
+        self.track_positions = (None, None)
         self.program = None                                           # our program_number, where programs share the PMT PID
         self.pmt_pcr_pid = None                                       # PCR_PID the PMT names, None for none (0x1FFF)
         self.first_rap = None                                         # stream offset of the first video random-access packet
@@ -998,16 +999,22 @@ class TsParser:
         self.pmt_pcr_pid = None if pcr_pid == 0x1FFF else pcr_pid    # 0x1FFF: the program carries no PCR
         j = 12 + ((section[10] & 0x0F) << 8 | section[11])
         video = audio = None
+        video_pos = audio_pos = None
+        position = 0
         while j + 5 <= stop:
             pid = (section[j + 1] & 0x1F) << 8 | section[j + 2]
             info = (section[j + 3] & 0x0F) << 8 | section[j + 4]
             if video is None and section[j] in VIDEO_STREAM_TYPES:
                 video = pid
+                video_pos = position
                 self.video_type = section[j]
             elif audio is None and carries_audio(section[j], section, j + 5, min(j + 5 + info, stop)):
                 audio = pid
+                audio_pos = position
+            position += 1
             j += 5 + info
         with self.holes_lock:
+            self.track_positions = video_pos, audio_pos
             self.video.adopt(video)
             self.audio.adopt(audio)
         return True
@@ -2978,16 +2985,17 @@ class SwitchingUpstream(Upstream):
                 if len(self.pending) >= 8 * 1024 * 1024:
                     raise ValueError("backup has no usable video start")
                 return
-            # FFmpeg can merge changed PIDs within a program, or keep the
-            # same PIDs across programs. Changing both creates unmapped tracks.
-            if (self.parser.service_id is not None and self.probe.service_id is not None
-                    and self.parser.service_id != self.probe.service_id
-                    and (self.parser.video.pid != self.probe.video.pid
-                         or self.parser.audio.pid != self.probe.audio.pid)):
+            # FFmpeg can match a changed PID by position in the same PMT.
+            # A changed program or a reordered track can defeat that mapping.
+            changed_pids = (self.parser.video.pid != self.probe.video.pid
+                            or self.parser.audio.pid != self.probe.audio.pid)
+            changed_service = (self.parser.service_id is not None and self.probe.service_id is not None
+                               and self.parser.service_id != self.probe.service_id)
+            if changed_pids and (changed_service or self.parser.track_positions != self.probe.track_positions):
                 if not self.rotation.failed:
                     # A manual selection needs a fresh remux, not a demotion.
                     self.stop.set()
-                raise ValueError("backup changes both service and track IDs")
+                raise ValueError("backup has incompatible service or track mapping")
             data, self.pending, self.probe = bytes(self.pending), bytearray(), None
             super().pass_on(data)
             self.rotation.needs_probe = False
