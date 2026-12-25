@@ -2747,7 +2747,10 @@ class Rotation:
         self.failed.append(self.current)
         seen = {eligible.get(i) for i in self.failed}
         for target in order:
-            if target not in eligible or eligible[target] in seen or target in self.failed:
+            if target not in eligible or target in self.failed:
+                continue
+            if eligible[target] in seen:
+                self.failed.append(target)
                 continue
             if not self._check_active(upstream):
                 return False
@@ -2778,6 +2781,7 @@ class Rotation:
                         self.current = target
                         self.expected = None
                         seen.add(eligible[target])
+                        self.failed.append(target)
                         continue
             return self._resume(upstream)
         self.failed.clear()  # no backup or all failed, keep the saved order
@@ -2796,14 +2800,17 @@ class Rotation:
         return True
 
     def _resume(self, upstream):
-        if not self.attached.wait(5) or not self.replacement or upstream.stop.is_set():
-            upstream.stop.set()
-            return False
-        target, url, ua = self.replacement
-        if target != self.current or url != upstream.url:
-            self.needs_probe = True
-        self.current, upstream.url, upstream.ua = target, url, ua
-        self.external = False
+        attached = self.attached.wait(5)
+        with self.handoff_lock:
+            if not attached or not self.replacement or upstream.stop.is_set():
+                upstream.stop.set()
+                return False
+            target, url, ua = self.replacement
+            if target != self.current or url != upstream.url:
+                self.needs_probe = True
+            self.current, upstream.url, upstream.ua = target, url, ua
+            self.expected = None
+            self.external = False
         log(f"failover: selected stream {self.current}, retaining buffered media")
         # Allow a just-closed TCP connection to drain. The provider can
         # still reject the next open, in which case retries remain serial.

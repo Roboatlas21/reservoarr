@@ -81,9 +81,39 @@ def test_metadata_only_switch_skips_resolved_duplicate(case, has_backup):
     assert rotation.current == (3 if has_backup else 2)
     rotation.confirmed()
     if has_backup:
-        api.save.assert_called_once_with([2, 3, 1])
+        api.save.assert_called_once_with([3, 1, 2])
     else:
         api.save.assert_not_called()
+
+
+def test_duplicate_of_failed_url_moves_behind_working_feed(case):
+    rotation, upstream, api, _ = case
+    api.sources.return_value = ([1, 2, 3], {1: "a", 2: "a", 3: "c"})
+    assert rotation.advance(upstream)
+    api.switch.assert_called_once_with(3)
+    rotation.confirmed()
+    api.save.assert_called_once_with([3, 1, 2])
+
+
+def test_manual_switch_during_drain_wait(case):
+    rotation, upstream, api, state = case
+
+    def manual(delay):
+        assert delay == 0.35
+        assert rotation.expected is None
+        state["stream_id"] = 3
+        rotation.external = True
+        rotation.replacement = 3, "manual", "agent"
+        rotation.attached.set()
+
+    upstream.stop.wait.side_effect = manual
+    assert rotation.advance(upstream)
+    assert rotation.external
+    upstream.stop.wait.side_effect = None
+    assert rotation.advance(upstream)
+    assert upstream.url == "manual"
+    assert not rotation.failed
+    api.switch.assert_called_once_with(2)
 
 
 @pytest.mark.parametrize("code", [404, 502])

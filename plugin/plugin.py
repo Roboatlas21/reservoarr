@@ -327,7 +327,7 @@ class Plugin:
             profile.save()
             verb = "Created"
 
-        msg = f"{verb} '{name}' profile (command={self.dst_script})"
+        msg = f"{verb} '{name}' profile (command={profile.command})"
 
         if self.settings.get("set_as_default"):
             try:
