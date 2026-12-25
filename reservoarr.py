@@ -2767,6 +2767,18 @@ class Rotation:
                     return False
                 self.expected = None
                 continue  # unavailable profile, no slot, or rejected switch
+            # Dispatcharr can acknowledge a metadata-only switch after
+            # provider URL rewriting. No replacement command is launched.
+            if not self.attached.is_set() and not self.detached.is_set():
+                state = self.api.status()
+                with self.handoff_lock:
+                    if (self.matches(state, target) and state.get("url") == upstream.url
+                            and state.get("client_count") and not upstream.stop.is_set()
+                            and not self.detached.is_set() and not self.attached.is_set()):
+                        self.current = target
+                        self.expected = None
+                        seen.add(eligible[target])
+                        continue
             return self._resume(upstream)
         self.failed.clear()  # no backup or all failed, keep the saved order
         self._check_active(upstream)

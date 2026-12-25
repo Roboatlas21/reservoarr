@@ -62,6 +62,30 @@ def test_no_distinct_candidate_retries_same_source(case, eligible):
     api.save.assert_not_called()
 
 
+@pytest.mark.parametrize("has_backup", [True, False])
+def test_metadata_only_switch_skips_resolved_duplicate(case, has_backup):
+    rotation, upstream, api, state = case
+    switch = api.switch.side_effect
+    if not has_backup:
+        api.sources.return_value = ([1, 2], {1: "a", 2: "b"})
+
+    def metadata_only(target):
+        if target == 2:
+            state.update(stream_id=2, url=upstream.url)
+        else:
+            switch(target)
+
+    api.switch.side_effect = metadata_only
+    assert rotation.advance(upstream) == has_backup
+    assert not upstream.stop.is_set()
+    assert rotation.current == (3 if has_backup else 2)
+    rotation.confirmed()
+    if has_backup:
+        api.save.assert_called_once_with([2, 3, 1])
+    else:
+        api.save.assert_not_called()
+
+
 @pytest.mark.parametrize("code", [404, 502])
 def test_busy_profile_is_skipped_without_demotion(case, resv, code):
     rotation, upstream, api, _ = case
