@@ -695,6 +695,7 @@ class TsParser:
         self.rate_marks = deque()                                     # (fed, cum_pcr), ~90s content span
         self.cush_marks = deque()                                     # (fed, cum_pcr, pace_s or None), popped as released
         self.pmt_pid = None
+        self.service_id = None
         self.program = None                                           # our program_number, where programs share the PMT PID
         self.pmt_pcr_pid = None                                       # PCR_PID the PMT names, None for none (0x1FFF)
         self.first_rap = None                                         # stream offset of the first video random-access packet
@@ -977,6 +978,7 @@ class TsParser:
                     for j in range(8, len(section) - 7, 4) if section[j] << 8 | section[j + 1]]
         if programs:
             program, pmt_pid = programs[0]
+            self.service_id = program
             if pmt_pid != self.pmt_pid:
                 self.psi.pop(self.pmt_pid, None)
                 self.pmt_pid = pmt_pid
@@ -2934,6 +2936,13 @@ class SwitchingUpstream(Upstream):
                 if len(self.pending) >= 8 * 1024 * 1024:
                     raise ValueError("backup has no usable video start")
                 return
+            # FFmpeg can merge changed PIDs within a program, or keep the
+            # same PIDs across programs. Changing both creates unmapped tracks.
+            if (self.parser.service_id is not None and self.probe.service_id is not None
+                    and self.parser.service_id != self.probe.service_id
+                    and (self.parser.video.pid != self.probe.video.pid
+                         or self.parser.audio.pid != self.probe.audio.pid)):
+                raise ValueError("backup changes both service and track IDs")
             data, self.pending, self.probe = bytes(self.pending), bytearray(), None
             super().pass_on(data)
             self.rotation.confirmed()
