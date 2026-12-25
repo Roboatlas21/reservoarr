@@ -235,6 +235,18 @@ def test_reject_unmapped_backup_before_promotion(resv, stream, service, video, a
     up.rotation.confirmed.assert_not_called()
 
 
+def test_incremental_reads_keep_packet_alignment(resv, stream):
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    up.rotation = Mock()
+    data = (b"\x47\x1f\xff\x10" + b"\xff" * 184) * 5
+    response = Mock()
+    response.read1.side_effect = [data[:7], data[7:602], data[602:], b""]
+    up.drain(response)
+    response.read.assert_not_called()
+    assert up.parsed_total == stream.reservoir.in_total == len(data)
+    assert b"".join(stream.reservoir.chunks) == data
+
+
 def test_low_reserve_uses_silence_and_media_time(resv, stream):
     up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
     up.opened = 10

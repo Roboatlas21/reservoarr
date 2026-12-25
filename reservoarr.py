@@ -1477,6 +1477,7 @@ class Upstream:
         self.response = None                                          # live urllib response (for a forced abort)
         self.corrupt_seen = deque()                                   # (monotonic ts, dts) from ffmpeg stderr
         self.arrived_total = 0                                        # bytes off the wire, held replay and dropped partials included
+        self.parsed_total = 0
         self.last_arrival = None                                      # monotonic time of the last of them
         self.processing = False                                      # read completed, still handing data to the reservoir
         self.max_gap = 0.0                                            # longest wait between reads since take_max_gap()
@@ -1575,6 +1576,7 @@ class Upstream:
             piece = bytes(d[start:start + CHUNK])
             self.reservoir.put(piece)
             self.parser.feed(piece)                                   # observe outside the reservoir lock
+            self.parsed_total = self.reservoir.in_total
 
     def run(self):
         first = True
@@ -1672,10 +1674,11 @@ class Upstream:
         checked = False
         conn_bytes = 0
         conn_t0 = time.monotonic()
+        read = getattr(r, "read1", r.read) if self.rotation else r.read
         try:
             while not self.stop.is_set() and not self.force.is_set():
                 try:
-                    d = r.read(CHUNK)
+                    d = read(CHUNK)
                 except Exception:
                     if self.force.is_set():
                         break                                        # our own abort unblocked the read; not an error
@@ -1684,6 +1687,14 @@ class Upstream:
                     if not self.force.is_set():                      # an aborted read ends as an EOF too
                         log("upstream EOF")
                     break
+                if not checked and self.rotation and len(d) < 16:
+                    # A short first read may split an HLS, HTML or MP4 signature.
+                    # Retain it until the prefix can be checked.
+                    d = aligner.carry + d
+                    aligner.carry = b""
+                    if len(d) < 16:
+                        aligner.carry = d
+                        continue
                 if not checked:
                     checked = True
                     kind = non_ts_kind(d)
@@ -2508,7 +2519,7 @@ class Stream:
                 break
             # Record the input position before measuring. A blocked output can
             # leave this estimate behind while the fetcher keeps filling the buffer.
-            received = self.reservoir.in_total
+            received = self.upstream.parsed_total
             level = pacer.measure(released_total)
             self.upstream.cushion = (level.cush, received)
             if d:
