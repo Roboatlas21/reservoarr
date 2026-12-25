@@ -214,6 +214,18 @@ def test_idle_replacement_still_checks_for_channel_stop(resv, bridges, stream, r
     assert stream.stop.is_set()
 
 
+def test_stream_info_replay_only_on_same_source(resv):
+    diagnostics = resv.BridgeDiagnostics()
+    diagnostics.send("Input #0\n", header=True)
+    same = Mock()
+    diagnostics.attach(same)
+    same.send.assert_called_once_with(b"DInput #0\n", socket.MSG_DONTWAIT)
+    changed = Mock()
+    diagnostics.attach(changed, same_source=False)
+    diagnostics.send("Input #0\n", header=True)
+    changed.send.assert_not_called()
+
+
 def test_switch_with_backlogged_pipe(resv, bridges, stream, rotation, tmp_path):
     """A killed input leaves both unread pipe data and unsent worker data."""
     listener, connect = bridges
@@ -247,7 +259,8 @@ def test_switch_with_backlogged_pipe(resv, bridges, stream, rotation, tmp_path):
         output = bytearray()
         replacement = connect()
         with transfer(replacement) as pipe:
-            assert replacement.recv(100) == b"DInput #0\n"
+            assert rotation.attached.wait(2)
+            stream.diagnostics.send("Input #0\n", header=True)
             stream.diagnostics.send("frame=1 speed=1x\n")
             assert replacement.recv(100) == b"Dframe=1 speed=1x\n"
             while select_ready(pipe):

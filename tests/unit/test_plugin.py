@@ -404,6 +404,18 @@ def test_never_regenerate_over_stock_profile(box, command, parameters):
     assert [p.name for p in box.profiles] == ["reservoarr", "Reservoarr Failover"]
 
 
+def test_regenerate_quoted_profile_and_reject_malformed_parameters(box):
+    plugin = box.load()
+    run(plugin, "generate_profile")
+    profile = box.profiles[0]
+    profile.parameters = f'"{box.script}" {{streamUrl}} {{userAgent}}'
+    assert run(plugin, "generate_profile")["status"] == "ok"
+    profile.parameters = '"unclosed'
+    with pytest.raises(RuntimeError, match="quoting"):
+        run(plugin, "generate_profile")
+    assert profile.parameters == '"unclosed'
+
+
 def test_generate_and_reinstall_when_all_is_well(box):
     plugin = box.load()
     result = run(plugin, "generate_profile")

@@ -233,7 +233,8 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
                         while b"speed=" not in output.read_bytes() and time.monotonic() < deadline:
                             time.sleep(0.05)
                         stderr = output.read_bytes()
-                        assert b"Input #0" in stderr and b"Video:" in stderr
+                        assert (b"Input #0" in stderr) == (source == 1)
+                        assert (b"Video:" in stderr) == (source == 1)
                         assert b"frame=" in stderr and b"speed=" in stderr
             assert calls == ["/1.ts", "/2.ts"] and peak == 1
             assert published > 0 and len(bridges) == 2

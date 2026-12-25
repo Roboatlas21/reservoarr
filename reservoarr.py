@@ -1725,17 +1725,25 @@ class BridgeDiagnostics:
     def __init__(self):
         self.link = None
         self.header = None
+        self.initial_source = True
         self.lock = threading.Lock()
 
-    def attach(self, link):
+    def attach(self, link, *, same_source=True):
         with self.lock:
             self.link = link
+            if not same_source:
+                # FFmpeg probes only once. Even a late header describes the
+                # initial input, never the replacement's provider stream.
+                self.initial_source = False
+                self.header = None
             if self.header:
                 self._send(self.header)
 
     def send(self, text, *, header=False):
         with self.lock:
             if header:
+                if not self.initial_source:
+                    return
                 self.header = text
             self._send(text)
 
@@ -3196,7 +3204,7 @@ def relay_bridges(listener, link, reader, stream, rotation):
                     tail = history.rewind(state, rotation.origin)
                 pending[:0] = tail
                 if stream.diagnostics is not None:
-                    stream.diagnostics.attach(link)
+                    stream.diagnostics.attach(link, same_source=reconnect and target == rotation.current)
                 log(f"failover: bridge replaced, replaying {len(tail)} unpublished bytes")
                 rotation.replacement = target, url, ua
                 rotation.detached.clear()

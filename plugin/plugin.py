@@ -287,8 +287,13 @@ class Plugin:
             return {"status": "error", "message": install_problem}
 
         existing = StreamProfile.objects.filter(name__iexact=name).first()
-        if existing and self.dst_script not in (existing.command + " " + (existing.parameters or "")).split():
-            return {"status": "error", "message": "Choose another name. This profile belongs to a different installation."}
+        if existing and existing.command != self.dst_script:
+            try:
+                parameters = shlex.split(existing.parameters or "")
+            except ValueError:
+                return {"status": "error", "message": "Check the quoting in the existing profile parameters."}
+            if existing.command != "/usr/bin/env" or self.dst_script not in parameters:
+                return {"status": "error", "message": "Choose another name. This profile belongs to a different installation."}
         defaults = {
             "command": "/usr/bin/env",
             "parameters": "RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs " + shlex.quote(self.dst_script) + " {streamUrl} {userAgent}",
