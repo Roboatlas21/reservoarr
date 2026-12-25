@@ -29,8 +29,12 @@ def checkout(tmp_path):
     return tmp_path
 
 
-def test_only_public_inputs_in_separate_package(checkout):
-    env = {k: v for k, v in os.environ.items() if k not in {"VERSION", "SOURCE_DATE_EPOCH"}}
+@pytest.fixture
+def env():
+    return {k: v for k, v in os.environ.items() if k not in {"VERSION", "SOURCE_DATE_EPOCH"}}
+
+
+def test_only_public_inputs_in_separate_package(checkout, env):
     cmd = [sys.executable, "tools/build_zip.py"]
     subprocess.run(cmd, cwd=checkout, env=env, check=True)
     meta = json.loads((checkout / "plugin/plugin.json").read_text())
@@ -48,14 +52,14 @@ def test_only_public_inputs_in_separate_package(checkout):
     assert package.read_bytes() == initial
 
 
-def test_refuse_link_to_private_file(checkout):
+def test_refuse_link_to_private_file(checkout, env):
     version = json.loads((checkout / "plugin/plugin.json").read_text())["version"]
     package = checkout / f"reservoarr_failover-{version}.zip"
     package.write_bytes(b"previous build")
     logo = checkout / "plugin/logo.png"
     logo.unlink()
     logo.symlink_to("dispatcharr.key")
-    result = subprocess.run([sys.executable, "tools/build_zip.py"], cwd=checkout,
+    result = subprocess.run([sys.executable, "tools/build_zip.py"], cwd=checkout, env=env,
                             capture_output=True, text=True, check=False)
     assert result.returncode != 0
     assert "Expected a regular source file" in result.stderr

@@ -1132,7 +1132,10 @@ class Reservoir:
             self.bytes += len(piece)
             self.in_total += len(piece)
             self.last_ingest = time.monotonic()
-            self.in_marks.append((self.last_ingest, self.in_total))
+            # Small HTTP chunks can arrive thousands of times per second.
+            # Keep a baseline every 100 ms and use the exact latest byte count.
+            if not self.in_marks or self.last_ingest - self.in_marks[-1][0] >= 0.1:
+                self.in_marks.append((self.last_ingest, self.in_total))
             self.cond.notify_all()
 
     def take(self, timeout):
@@ -1227,7 +1230,7 @@ class Reservoir:
         if len(marks) < 2:
             return RATE_FLOOR
         (t0, b0) = marks[0]
-        b1 = marks[-1][1]
+        b1 = self.in_total
         if now - t0 < 5:
             return RATE_FLOOR
         return max((b1 - b0) / (now - t0), RATE_FLOOR)
@@ -1672,6 +1675,7 @@ class Upstream:
         Only whole TS packets go on to the reservoir (see PacketAligner)."""
         aligner = PacketAligner()
         checked = False
+        prefix = b""
         conn_bytes = 0
         conn_t0 = time.monotonic()
         read = getattr(r, "read1", r.read) if self.rotation else r.read
@@ -1683,18 +1687,16 @@ class Upstream:
                     if self.force.is_set():
                         break                                        # our own abort unblocked the read; not an error
                     raise                                            # genuine read error -> backoff path in run()
-                if not d:
+                if not d and not prefix:
                     if not self.force.is_set():                      # an aborted read ends as an EOF too
                         log("upstream EOF")
                     break
-                if not checked and self.rotation and len(d) < 16:
-                    # A short first read may split an HLS, HTML or MP4 signature.
-                    # Retain it until the prefix can be checked.
-                    d = aligner.carry + d
-                    aligner.carry = b""
-                    if len(d) < 16:
-                        aligner.carry = d
+                if not checked and self.rotation:
+                    # Check the combined prefix, including a short body at EOF.
+                    if d and len(prefix) + len(d) < 16:
+                        prefix += d
                         continue
+                    d, prefix = prefix + d, b""
                 if not checked:
                     checked = True
                     kind = non_ts_kind(d)

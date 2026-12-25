@@ -235,6 +235,16 @@ def test_reject_unmapped_backup_before_promotion(resv, stream, service, video, a
     up.rotation.confirmed.assert_not_called()
 
 
+@pytest.mark.parametrize("suffix", [b"M3U", b"M3U\nhttp://example.invalid/segment.ts\n"])
+def test_split_playlist_never_reaches_buffer(resv, stream, suffix):
+    up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
+    up.rotation = Mock()
+    response = Mock()
+    response.read1.side_effect = [b"#EXT", suffix, b""]
+    up.drain(response)
+    assert up.arrived_total == stream.reservoir.in_total == 0
+
+
 def test_incremental_reads_keep_packet_alignment(resv, stream):
     up = resv.SwitchingUpstream("http://offline", "ua", stream.reservoir, stream.parser, stream.stop)
     up.rotation = Mock()
