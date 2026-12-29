@@ -84,8 +84,8 @@ class Plugin:
                 "label": "Automatic stream failover (experimental)",
                 "type": "boolean",
                 "default": False,
-                "description": "Keep the buffer on a switch and move failed streams to the end "
-                               "of this channel's saved order once a backup supplies video. "
+                "description": "Detect slow provider feeds while buffered video plays, use Dispatcharr's "
+                               "analysis as a fallback and put a verified backup first for the next tune. "
                                "Requires a private Dispatcharr admin API key file at "
                                "/data/reservoarr_failover/dispatcharr.key. See docs/FAILOVER.md.",
             },

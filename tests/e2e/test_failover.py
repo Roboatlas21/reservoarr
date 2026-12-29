@@ -1,8 +1,8 @@
 """Replace the input process via a loopback Dispatcharr API double.
 
-One real fetcher and FFmpeg process. The first HTTP media request is closed
-by the simulated provider, not by the controller. The controller never polls
-or calls a switch. A second stream request is counted even if it overlaps.
+One real fetcher and FFmpeg process. The provider either closes the first
+stream or keeps trickling while Dispatcharr still reports healthy playback.
+The controller never calls a switch. Overlapping requests count separately.
 """
 import http.server
 import json
@@ -52,9 +52,14 @@ def test_ffmpeg_follows_new_track_pids(tmp_path, synth_ts, resv):
 
 @pytest.mark.e2e
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux local peer credentials")
-@pytest.mark.parametrize("modern", [False, True], ids=["legacy", "flush-on-switch"])
-@pytest.mark.parametrize("stop_during_open", [False, True])
-def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
+@pytest.mark.parametrize(("modern", "stop_during_open", "trickle"), [
+    pytest.param(False, False, False, id="legacy"),
+    pytest.param(True, False, False, id="flush-on-switch"),
+    pytest.param(False, True, False, id="legacy-stop"),
+    pytest.param(True, True, False, id="flush-on-switch-stop"),
+    pytest.param(True, False, True, id="upstream-shortfall-with-full-client-buffer"),
+])
+def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, trickle):
     key = tmp_path / "key"
     key.write_text("loopback-test")
     key.chmod(0o600)
@@ -138,6 +143,16 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
                         return
                     self.send_response(200)
                     self.end_headers()
+                    if trickle and self.path == "/1.ts":
+                        # Give FFmpeg eighteen seconds of media, then keep the
+                        # socket live with ~12% of the required delivery rate.
+                        front = 188 * 28700
+                        self.wfile.write(media[:front])
+                        for pos in range(front, len(media), 188 * 40):
+                            if select.select([self.connection], [], [], 0.2)[0] or done.is_set():
+                                return
+                            self.wfile.write(media[pos:pos + 188 * 40])
+                        return
                     self.wfile.write(media)
                     if self.path == "/1.ts":
                         primary_ready.wait(12)
@@ -160,7 +175,8 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
             else:
                 assert self.path == "/proxy/ts/status/" + channel
                 self.reply(stream_id=selected, url=f"{url}/{selected}.ts", buffer_index=published,
-                           started_at=1, state="active", client_count=0 if stopping.is_set() else 1,
+                           started_at=1, state="active", cushion_remaining=4.0,
+                           client_count=0 if stopping.is_set() else 1,
                            m3u_profile_id=server.server_port)
 
         def do_POST(self):
@@ -220,8 +236,13 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern):
                 with pytest.raises(resv.ProfileUnavailable):
                     contender.claim(server.server_port, 1)
             else:
-                assert changed.wait(12), log.read_text()
+                assert changed.wait(16 if trickle else 12), log.read_text()
                 assert saved == [{"streams": [2, 1]}]
+                if trickle:
+                    message = next(line for line in log.read_text().splitlines() if "upstream shortfall" in line)
+                    assert float(message.split("local reserve ")[1].rstrip("s")) > 4
+                    assert "Dispatcharr reports buffering" not in log.read_text()
+                    assert "upstream EOF" not in log.read_text()
                 deadline = time.monotonic() + 3
                 while not (tmp_path / "2").stat().st_size and time.monotonic() < deadline:
                     time.sleep(0.05)

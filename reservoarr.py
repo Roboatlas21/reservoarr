@@ -243,10 +243,9 @@ PSI_MAX_BYTES = 1024
 PES_HEAD_BYTES = 19
 
 FFMPEG_BIN = os.getenv("RESV_FFMPEG_BIN", "/usr/local/bin/ffmpeg")    # Dispatcharr AIO container default
-# Dispatcharr's buffering watchdog only reads `speed=` off a stderr line that also
-# carries `frame=`, and `-loglevel warning` hides ffmpeg's progress line. Off by
-# default: turning it on hands Dispatcharr the signal it needs to fail a starving
-# feed over to the next stream, at the cost of a progress line every 0.5s.
+# With Advanced Stream Analysis off, Dispatcharr can use FFmpeg's progress
+# line for buffering detection. With it on, Dispatcharr measures transport
+# timestamps directly, even when FFmpeg's progress line is suppressed.
 FFMPEG_STATS = os.getenv("RESV_FFMPEG_STATS", "0") == "1"
 # RESV_STREAM_INFO=1: Dispatcharr takes a stream's resolution, codecs, fps and audio
 # layout from the description ffmpeg prints at info level, and saves them at the line
@@ -2547,7 +2546,7 @@ class Stream:
             # leave this estimate behind while the fetcher keeps filling the buffer.
             received = self.upstream.parsed_total
             level = pacer.measure(released_total)
-            self.upstream.cushion = (level.cush, received)
+            self.upstream.cushion = (level.cush, received, time.monotonic())
             if d:
                 pacer.pace(len(d), level)
                 aligned, tail = align_to_188(tail, d)
@@ -2641,8 +2640,8 @@ class Dispatcharr:
         finally:
             conn.close()
 
-    def status(self):
-        return self.request("GET", f"/proxy/ts/status/{self.uuid}")
+    def status(self, *, timeout=3):
+        return self.request("GET", f"/proxy/ts/status/{self.uuid}", timeout=timeout)
 
     def flushes_packets(self):
         # 0.33 introduced mark_discontinuity(). Earlier releases discarded
@@ -2668,8 +2667,8 @@ class Dispatcharr:
             raise ValueError("unverified provider profile")
         return limit
 
-    def sources(self):
-        data = self.request("GET", self.path + "?include_streams=true")
+    def sources(self, *, timeout=3):
+        data = self.request("GET", self.path + "?include_streams=true", timeout=timeout)
         entries = data["streams"]
         order = [s["id"] for s in entries]
         if data["uuid"] != self.uuid or len(set(order)) != len(order) or not all(type(i) is int for i in order):
@@ -2851,12 +2850,16 @@ class Rotation:
             if order != self.order or self.current not in order:
                 log("failover: channel edited during switch, leaving priorities alone")
                 return
-            if not self.matches(self.api.status(), self.current) or self.detached.is_set():
+            state = self.api.status()
+            if (not self.matches(state, self.current) or not state.get("client_count")
+                    or self.detached.is_set() or self.external):
                 return
-            new = [s for s in order if s not in failed] + failed
+            # A busy profile may have been skipped. Keep it ahead of failed
+            # sources, but make the verified winner first on the next tune.
+            new = [self.current] + [s for s in order if s != self.current and s not in failed] + failed
             if new != order:
                 self.api.save(new)
-                log(f"failover: moved failed streams {failed} behind healthy alternatives")
+                log(f"failover: promoted stream {self.current}, moved failed streams {failed} to the end")
         except Exception as exc:
             log(f"failover: priority update failed ({type(exc).__name__}), keeping playback")
 
@@ -2950,6 +2953,7 @@ class SwitchingUpstream(Upstream):
     """The only media reader. Keep unverified replacement bytes out of the reservoir."""
 
     probe = None
+    analysis_cut = None
 
     def recovering(self, now):
         """Give a silent feed's first handoff time to finish, once per gap."""
@@ -2995,6 +2999,17 @@ class SwitchingUpstream(Upstream):
     def pass_on(self, data):
         if not data:
             return
+        if self.analysis_cut is not None and self.analysis_cut is self.response:
+            # A trickling source can still finish its last video PES. Switching
+            # mid-picture produced decoder errors on the old feed's last frame.
+            pid = self.parser.video.pid
+            for i in range(0, len(data) - 187, 188):
+                if (data[i] == 0x47 and data[i + 1] & 0x40 and data[i + 3] & 0x10
+                        and ((data[i + 1] & 31) << 8 | data[i + 2]) == pid):
+                    self.force.set()
+                    if i:
+                        super().pass_on(data[:i])
+                    return
         if self.probe is not None:
             self.pending.extend(data)
             self.probe.feed(data)
@@ -3038,7 +3053,119 @@ class SwitchingUpstream(Upstream):
         return ((self.probe is not None and now - self.opened >= FAILOVER_OPEN_S)
                 or (STALL_S > 0 and (gap >= STALL_S or (gap >= FAILOVER_MIN_S and low))))
 
+    def input_shortfall(self, live, history, now):
+        """Measure missing *media seconds* before the client can see a gap.
+
+        PCR advances with content, even on variable bitrate feeds. A front
+        load cannot pay for a future outage. Catch-up bursts cancel debt.
+        Keep at most a minute so old dips cannot trigger a later switch.
+        """
+        if (live is None or live is not self.response or self.probe is not None
+                or self.reservoir.full or self.cushion is None or self.parser.cum_pcr <= 0):
+            history.clear()
+            return 0.0
+        if history and (history[-1][0] is not live or now - history[-1][1] > 2):
+            history.clear()
+        while history and now - history[0][1] > 60:
+            history.popleft()
+        # Wall time minus the provider clock rises when the input slows.
+        lag = now - self.parser.cum_pcr
+        history.append((live, now, lag))
+        return lag - min(mark for _, _, mark in history)
+
+    def ready_for_switch(self, live, shortfall=0.0):
+        # Check before and after the API call. A replacement, a refilled
+        # reservoir or a blocked writer invalidates the old observation.
+        sample = self.cushion
+        if sample is None:
+            return False
+        pending = self.reservoir.in_total - sample[1]
+        # A slow provider is still writing. A poll can repeatedly coincide
+        # with the next small read before the pacer measures it. Accept up to
+        # one pacing slice for 100 ms, only on the provider clock path.
+        if pending and (not shortfall or not 0 < pending <= PACE_SLICE
+                        or time.monotonic() - sample[2] > 0.1):
+            return False
+        return (live is not None and self.response is live
+                and not self.stop.is_set() and not self.force.is_set()
+                and not self.rotation.detached.is_set() and not self.rotation.external
+                and self.probe is None and not self.processing and not self.reservoir.full
+                # With a small reserve, switch once the missing media
+                # equals what remains. Allow normal gaps of up to 3s.
+                and (shortfall >= FAILOVER_MIN_S
+                     or (sample[0] <= FAILOVER_RESERVE_S and shortfall >= max(3.0, sample[0]))
+                     or (shortfall == 0 and sample[0] <= min(2.0, FAILOVER_RESERVE_S))))
+
+    def switch_signal(self, live, *, confirm, shortfall=0.0):
+        """Verify the viewer and source. Healthy downstream is expected on an early switch."""
+        if not self.ready_for_switch(live, shortfall):
+            return False
+        rot = self.rotation
+        source = rot.current
+        started = time.monotonic()
+        try:
+            if confirm:
+                # Never cut a trickling feed when we already know there is
+                # no distinct backup. The fetcher rechecks order on switch.
+                order, eligible = rot.api.sources(timeout=0.5)
+                if source not in order or not any(url != eligible.get(source) for url in eligible.values()):
+                    return False
+            state = rot.api.status(timeout=0.5)
+            left = state.get("cushion_remaining")
+            empty = type(left) in (int, float) and left == 0 and state.get("state") == "buffering"
+            return ((shortfall > 0 or empty) and state.get("state") in ("active", "buffering")
+                    and rot.matches(state, source) and state.get("url") == self.url
+                    and state.get("client_count", 0) > 0 and time.monotonic() - started < 1.0
+                    and self.ready_for_switch(live, shortfall))
+        except (ApiFailure, OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError):
+            # Optional telemetry. Missing or stale observations never trigger
+            # a switch or interfere with the independent silence watchdog.
+            return False
+
+    def watch_analysis(self):
+        # Watch the provider locally. Dispatcharr sees only our paced output,
+        # so its own empty-buffer report is a fallback for unmeasurable gaps.
+        history = deque()
+        previous = None
+        while not self.stop.wait(0.5):
+            live = self.response
+            loss = self.input_shortfall(live, history, time.monotonic())
+            early = loss > 0 and self.ready_for_switch(live, loss)
+            shortfall = loss if early else 0.0
+            confirm = previous is not None and previous[0] is live and previous[1] == early
+            # Only act if the source is still losing ground. A burst that
+            # catches up or a feed back at real time cancels confirmation.
+            if confirm and early and loss <= previous[2] + 0.01:
+                previous = None
+                continue
+            previous = None
+            if not self.switch_signal(live, confirm=confirm, shortfall=shortfall):
+                continue
+            if not confirm:
+                previous = (live, early, loss)
+                continue
+            with self.lock:
+                if not self.ready_for_switch(live, shortfall):
+                    continue
+                self.analysis_cut = live
+            if early:
+                log(f"failover: upstream shortfall {loss:.1f}s, local reserve {self.cushion[0]:.1f}s")
+            else:
+                log("failover: Dispatcharr reports buffering with zero client buffer and low local reserve")
+            # Give the reader half a second to stop on a packet boundary.
+            # A silent socket must still yield well before a 5s native timeout.
+            if self.parser.video.pid is not None:
+                self.stop.wait(0.5)
+            with self.lock:
+                self.analysis_cut = None
+                if self.response is not live or self.force.is_set() or self.stop.is_set():
+                    continue
+                self.force.set()
+            abort_read(live)
+
     def stall_watchdog(self):
+        if STALL_S > 0:
+            threading.Thread(target=self.watch_analysis, daemon=True).start()
         while not self.stop.wait(0.25):
             with self.lock:
                 live = self.response

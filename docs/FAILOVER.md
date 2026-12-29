@@ -23,10 +23,10 @@ RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_f
 | `RESV_CHANNEL_ID` | unset | Dispatcharr's numeric channel placeholder |
 | `RESV_API_PORT` | 5656 | HTTP port on 127.0.0.1 inside the same container |
 | `RESV_API_KEY_FILE` | /data/reservoarr/dispatcharr.key | Private file containing the key |
-| `RESV_FAILOVER_MIN_S` | 12 | Minimum silence before a low-reserve switch |
-| `RESV_FAILOVER_RESERVE_S` | 10 | Act early when the estimated cushion falls to this many seconds or less |
+| `RESV_FAILOVER_MIN_S` | 12 | Missing seconds of incoming media that trigger a switch even with ample video in reserve. Also used by the low-reserve silence check. |
+| `RESV_FAILOVER_RESERVE_S` | 10 | With this many seconds or less left locally, compare the growing shortfall with the remaining reserve. |
 | `RESV_FAILOVER_OPEN_S` | 8 | HTTP opening timeout and a separate deadline for a usable replacement video start |
-| `RESV_STALL_S` | 25 | Hard silence threshold even with ample reserve. Zero disables the stall watchdog |
+| `RESV_STALL_S` | 25 | Hard silence threshold. Zero disables the stall checks. Backup validation still runs. |
 
 If the initial local API lookup fails, the worker ends without opening an untracked feed. Check access, profile placeholders and the log. To revert, select the ordinary input profile. Any stream order already saved stays in Dispatcharr and can be edited there.
 
@@ -39,6 +39,27 @@ Before opening a feed, the worker checks the assigned profile with the local API
 Stopping a channel while a backup is opening can leave a request waiting for response headers. The worker holds the slot while it finishes closing that request, bounded by the opening timeout plus half a second for cleanup. A new tune can wait up to one second for a busy slot. If the profile stays full or the worker cannot verify the assignment, it refuses that attempt. Dispatcharr handles retries and chooses the login. A rejected attempt does not demote the feed.
 
 The guard only covers workers using this mode in the same Linux network namespace (normally one container). Separate profiles using the same credentials, other containers and clients bypassing this mode can still exceed a login's real limit.
+
+## Switching while the reserve plays
+
+Automatic failover watches the provider before the video reaches the player. No extra profile option is required. Keep Dispatcharr's own buffering timeout enabled as a fallback.
+
+The worker checks the incoming MPEG-TS program clock (PCR) every half second. If ten real seconds pass and only two seconds of video arrive, the provider has fallen eight seconds behind. A catch-up burst reduces the shortfall. The worker keeps up to a minute of measurements for the current connection and drops them when the connection changes or the reservoir is full.
+
+With the default settings, the worker checks for a replacement under either condition.
+
+- The provider has fallen at least 12 seconds behind. Starting with 30 seconds of actual reserve leaves about 18 seconds for a switch before confirmation and connection delays.
+- At most 10 seconds remain and the provider has fallen behind by at least as much time as remains in reserve, with a three-second minimum. A feed starting with 16 seconds in reserve can switch after losing about eight seconds. A feed starting with six seconds can switch after losing about three.
+
+The shortfall must still be growing on a second observation. The worker checks the viewer, session, source and availability of a distinct alternative through the local API. A healthy client buffer is expected. The old feed gets up to half a second to finish a video packet before the connection closes. Buffered video continues playing while the normal fetcher opens and verifies the backup.
+
+## Fallbacks
+
+If the provider clock is unavailable, silence and connection checks still apply. Dispatcharr measures the paced output downstream of the reservoir. When at most two seconds remain locally, two consecutive reports of `state=buffering` and `cushion_remaining=0` can also trigger a switch. Missing reports leave the upstream checks in place.
+
+Dispatcharr retains its own timeout. Slow local requests, startup failures or a failing worker can still let Dispatcharr switch first. The worker leaves external switches alone to preserve manual choices. A 30-second target cannot guarantee that the provider delivered that much video or that a backup will open in time.
+
+In `delaybuf.log`, look for `upstream shortfall` and the reserve at the decision. `Dispatcharr reports buffering` identifies a downstream trigger. A subsequent `promoted stream` confirms that Dispatcharr accepted the new order.
 
 ## What happens on failure
 
@@ -60,11 +81,11 @@ When `RESV_REPLAY_SKIP=1`, a manual or automatic change of stream ID starts a ne
 | --- | --- | --- |
 | A, B, C | A fails, B supplies video | B, C, A |
 | A, B, C | A fails, B supplies no usable video, C works | C, A, B |
-| A, B, C | A fails, B has no capacity, C works | B, C, A |
+| A, B, C | A fails, B has no capacity, C works | C, B, A |
 | A, B, C | No replacement works, or a manual switch occurs | Unchanged |
 | A only | Feed fails | Retry A |
 
-A previously failed source remains available at the back of the list. The worker checks for edits before writing. It never promotes a source on a timer. Dispatcharr's own retry and shutdown behavior still applies when the reservoir runs out.
+After a successful automatic switch, the worker places the verified replacement first. Other unfailed sources retain their relative order. Failed sources move to the back in the order tried. The worker checks for edits and a current viewer before writing. Dispatcharr's own retry and shutdown behavior still applies when the reservoir runs out.
 
 ## Limits and validation
 

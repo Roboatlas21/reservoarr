@@ -1,5 +1,6 @@
 """Opt-in failover policy. No credentials, provider or Dispatcharr needed."""
 import threading
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -117,7 +118,7 @@ def test_manual_switch_during_drain_wait(case):
 
 
 @pytest.mark.parametrize("code", [404, 502])
-def test_busy_profile_is_skipped_without_demotion(case, resv, code):
+def test_winner_precedes_busy_profile_and_failed_feed_is_last(case, resv, code):
     rotation, upstream, api, _ = case
     switch = api.switch.side_effect
 
@@ -130,10 +131,10 @@ def test_busy_profile_is_skipped_without_demotion(case, resv, code):
     assert rotation.advance(upstream)
     assert upstream.url == "resolved-3"
     rotation.confirmed()
-    api.save.assert_called_once_with([2, 3, 1])
+    api.save.assert_called_once_with([3, 2, 1])
 
 
-@pytest.mark.parametrize("change", ["edit", "new_tune", "manual", "detached"])
+@pytest.mark.parametrize("change", ["edit", "new_tune", "manual", "detached", "no_clients", "external"])
 def test_stale_confirmation_cannot_mutate_channel(case, change):
     rotation, upstream, api, state = case
     assert rotation.advance(upstream)
@@ -143,6 +144,10 @@ def test_stale_confirmation_cannot_mutate_channel(case, change):
         state["started_at"] += 1
     elif change == "manual":
         state["stream_id"] = 3
+    elif change == "no_clients":
+        state["client_count"] = 0
+    elif change == "external":
+        rotation.external = True
     else:
         rotation.detached.set()
     rotation.confirmed()
@@ -316,6 +321,236 @@ def test_incremental_reads_keep_packet_alignment(resv, stream):
     response.read.assert_not_called()
     assert up.parsed_total == stream.reservoir.in_total == len(data)
     assert b"".join(stream.reservoir.chunks) == data
+
+
+@pytest.fixture
+def trickle(resv, stream, case, monkeypatch):
+    rotation, _, api, state = case
+    up = resv.SwitchingUpstream("a", "agent", stream.reservoir, stream.parser, stream.stop)
+    up.rotation = rotation
+    up.response = Mock()
+    up.opened = 10
+    up.last_arrival = 29.8
+    up.cushion = (0.0, 0)
+    state.update(url="a", state="buffering", cushion_remaining=0.0)
+    monkeypatch.setattr(resv, "abort_read", Mock())
+    return up, api, state
+
+
+@pytest.mark.parametrize(("reserve", "rate", "budget"), [
+    (30, 0.2, 4.0), (30, 0, 4.0), (16, 0.2, 4.0), (6, 0.2, 4.0), (16, 0.6, None),
+])
+def test_input_shortfall_switches_before_client_drain(resv, trickle, monkeypatch, reserve, rate, budget):
+    up, api, state = trickle
+    state.update(state="active", cushion_remaining=budget)
+    now = 0.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def tick(dt):
+        nonlocal now
+        now += dt
+        up.parser.cum_pcr = reserve + now * rate
+        up.cushion = (max(0, reserve - now * (1 - rate)), 0)
+        return up.force.is_set() or now >= 40
+
+    up.stop.wait = Mock(side_effect=tick)
+    up.watch_analysis()
+    assert up.force.is_set()
+    assert up.cushion[0] >= {30: 15, 16: 6.5, 6: 1}[reserve]
+    resv.abort_read.assert_called_once_with(up.response)
+    api.save.assert_not_called()
+
+
+def test_moderate_slowdown_recovers_with_time_to_spare(resv, trickle, monkeypatch):
+    # In the lab this source front-loaded 18.5 s, slowed to 20% of real
+    # time for 7 s and caught up. Its reserve never fell below 7 s.
+    up, api, state = trickle
+    state.update(state="active", cushion_remaining=4.0)
+    now = 0.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def tick(dt):
+        nonlocal now
+        now += dt
+        deficit = now * 0.8 if now <= 7 else 0
+        up.parser.cum_pcr = 18.5 + now - deficit
+        up.cushion = (13.5 - deficit, 0)
+        return now >= 12
+
+    up.stop.wait = Mock(side_effect=tick)
+    up.watch_analysis()
+    assert not up.force.is_set()
+    api.sources.assert_not_called()
+
+
+def test_small_read_between_pacer_samples_is_fresh_only_briefly(trickle, resv, monkeypatch):
+    up, _, _ = trickle
+    up.cushion = (5, 0, 42)
+    up.reservoir.put(bytes(188 * 40))
+    monkeypatch.setattr(resv.time, "monotonic", lambda: 42.04)
+    assert up.ready_for_switch(up.response, 6)
+    monkeypatch.setattr(resv.time, "monotonic", lambda: 42.15)
+    assert not up.ready_for_switch(up.response, 6)
+    up.cushion = (5, 0, 42.15)
+    up.reservoir.put(bytes(resv.PACE_SLICE))
+    assert not up.ready_for_switch(up.response, 6)
+
+
+def test_bursts_and_fresh_connections_clear_shortfall(trickle):
+    up, api, _ = trickle
+    history = deque()
+    up.cushion = (8, 0)
+    for step in range(60):
+        # An ordinary three-second delivery cadence alternates silence and bursts.
+        up.parser.cum_pcr = 10 + 3 * (step // 6)
+        loss = up.input_shortfall(up.response, history, step / 2)
+        assert 0 <= loss < 3
+    assert up.input_shortfall(up.response, history, 30.5) > 3
+    up.response = Mock()
+    assert up.input_shortfall(up.response, history, 31) == 0
+    up.reservoir.bytes = 2**32
+    assert up.input_shortfall(up.response, history, 32) == 0
+    assert not history
+    api.switch.assert_not_called()
+
+
+def test_provider_catches_up_during_confirmation(resv, trickle, monkeypatch):
+    up, api, state = trickle
+    state.update(state="active", cushion_remaining=4.0)
+    up.cushion = (6, 0)
+    up.parser.cum_pcr = 15
+    now = 0.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def tick(dt):
+        nonlocal now
+        now += dt
+        if api.status.called:
+            up.parser.cum_pcr = 15 + now
+        up.cushion = (6 + up.parser.cum_pcr - 15 - now, 0)
+        return now > 6
+
+    up.stop.wait = Mock(side_effect=tick)
+    up.watch_analysis()
+    api.status.assert_called_once()
+    assert not up.force.is_set()
+    resv.abort_read.assert_not_called()
+
+
+def test_analysis_handles_trickle_before_native_timeout(resv, trickle):
+    # Two TSN1 stalls with a depleted reservoir. Buffering persisted beyond
+    # five seconds while reads continued too frequently for the silence test.
+    up, api, state = trickle
+    assert not up.stalled(30)
+    up.stop.wait = Mock(side_effect=[False, False, True])
+    up.watch_analysis()
+    assert up.force.is_set()
+    resv.abort_read.assert_called_once_with(up.response)
+    assert api.status.call_count == 2
+    api.switch.assert_not_called()  # only the fetcher owns the next connection
+    api.save.assert_not_called()
+    up.stop.wait = Mock(return_value=False)
+    assert up.rotation.advance(up)
+    api.save.assert_not_called()
+    up.rotation.confirmed()
+    api.save.assert_called_once_with([2, 3, 1])
+
+
+def test_trickle_finishes_the_old_video_packet_before_switch(trickle):
+    up, _, _ = trickle
+    up.parser.video.pid = 256
+    up.analysis_cut = up.response
+    video = b"\x47\x01\x00\x10" + bytes(184)
+    audio_start = b"\x47\x41\x01\x10" + bytes(184)
+    video_start = b"\x47\x41\x00\x10" + bytes(184)
+    up.pass_on(video + audio_start)
+    assert not up.force.is_set()
+    up.pass_on(video + video_start + video)
+    assert up.force.is_set()
+    assert b"".join(up.reservoir.chunks) == video + audio_start + video
+
+
+def test_analysis_cut_never_follows_a_replacement(resv, trickle):
+    up, _, _ = trickle
+    up.parser.video.pid = 256
+
+    def wait(_):
+        if up.analysis_cut is not None:
+            assert up.analysis_cut is up.response
+            up.response = Mock()
+        return up.stop.wait.call_count > 3
+
+    up.stop.wait = Mock(side_effect=wait)
+    up.watch_analysis()
+    assert up.analysis_cut is None
+    assert not up.force.is_set()
+    resv.abort_read.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "active"}, {"state": "connecting"}, {"cushion_remaining": 0.1},
+    {"cushion_remaining": False}, {"cushion_remaining": None}, {"cushion_remaining": "0"},
+    {"client_count": 0}, {"stream_id": 2}, {"started_at": 11}, {"url": "changed"},
+])
+def test_analysis_requires_two_matching_empty_reports(resv, trickle, change):
+    up, api, state = trickle
+    api.status.side_effect = [state.copy(), {**state, **change}]
+    up.stop.wait = Mock(side_effect=[False, False, True])
+    up.watch_analysis()
+    assert not up.force.is_set()
+    resv.abort_read.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["refill", "pending_read", "full", "probe", "handoff", "stopped", "busy"])
+def test_analysis_leaves_healthy_or_changing_input_alone(trickle, reason):
+    up, api, _ = trickle
+    if reason == "refill":
+        up.cushion = (11, 0)
+    elif reason == "pending_read":
+        up.reservoir.put(bytes(188))
+    elif reason == "full":
+        up.reservoir.bytes = 2**32
+    elif reason == "probe":
+        up.probe = Mock()
+    elif reason == "handoff":
+        up.rotation.detached.set()
+    elif reason == "stopped":
+        up.stop.set()
+    else:
+        up.processing = True
+    assert not up.switch_signal(up.response, confirm=False)
+    api.status.assert_not_called()
+
+
+@pytest.mark.parametrize("event", ["error", "slow", "new_response", "manual", "refill", "no_backup", "missing"])
+def test_bad_or_outdated_analysis_never_aborts_input(trickle, event, resv, monkeypatch):
+    up, api, state = trickle
+    now = 30.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def lookup(*, timeout):
+        nonlocal now
+        assert timeout < 1 and not up.lock.locked()
+        if event == "error":
+            raise TimeoutError
+        if event == "slow":
+            now += 2
+        if event == "new_response":
+            up.response = Mock()
+        if event == "manual":
+            up.rotation.external = True
+        if event == "refill":
+            up.cushion = (12, 0)
+        if event == "missing":
+            state.pop("cushion_remaining")
+        return state
+
+    if event == "no_backup":
+        api.sources.return_value = ([1, 2], {1: "a", 2: "a"})
+    api.status.side_effect = lookup
+    assert not up.switch_signal(up.response, confirm=True)
+    assert not up.force.is_set()
+    api.switch.assert_not_called()
 
 
 def test_low_reserve_uses_silence_and_media_time(resv, stream):

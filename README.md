@@ -7,7 +7,10 @@ The plugin importer needs the ZIP created by the build script.
 
 The generated **Reservoarr Failover** profile uses a 30-second buffer target, a 12-second dry exit,
 stereo AAC and audio gap filling. Enable **Automatic stream failover** before generating the profile
-to switch between sources. See the [failover setup and limits](docs/FAILOVER.md).
+to switch between sources. The worker watches incoming media while the reserve plays.
+Dispatcharr's Advanced Stream Analysis provides a secondary warning when available.
+The verified replacement becomes the first choice for the next tune.
+See the [failover setup and limits](docs/FAILOVER.md).
 Keep the private API key on the Dispatcharr server in `/data/reservoarr_failover/dispatcharr.key`
 with mode `0600` and the parent directory set to `0700`. The build needs no credentials.
 
