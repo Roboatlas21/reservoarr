@@ -194,6 +194,13 @@ FAILOVER_RESERVE_S = env_num("RESV_FAILOVER_RESERVE_S", 10.0, above=True)
 FAILOVER_OPEN_S = env_num("RESV_FAILOVER_OPEN_S", 8.0, above=True)
 RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 0.0))        # extra wait after normal prefill
 PROMOTE_S = env_num("RESV_PROMOTE_S", 12.0, above=True)               # sustained delivery before saving order
+# The failover plugin supplies the defaults. Existing hand-written profiles
+# keep their previous behaviour until they explicitly enable each check.
+CLIP_KIB = env_num("RESV_CLIP_KIB", 0, int)
+BLACK_S = env_num("RESV_BLACK_S", 0, int)
+FROZEN_S = env_num("RESV_FROZEN_S", 0, int)
+QUIET_DB = env_num("RESV_QUIET_DB", 55, int)
+PROMOTE_HEIGHT = env_num("RESV_PROMOTE_HEIGHT", 0, int)
 GIVEUP_TRIES = env_num("RESV_GIVEUP_TRIES", 0, int)                   # exit after N no-data upstream tries so Dispatcharr fails over; 0=retry forever
 DRY_EXIT_S = env_num("RESV_DRY_EXIT_S", 5.0)                          # reservoir empty and no byte for this long: exit so Dispatcharr acts; 0=off
 DRY_EXIT_EVERY_S = 1860.0                                             # at most one such exit per URL; over Dispatcharr's 1800s retry window
@@ -1130,6 +1137,7 @@ class Reservoir:
         self.stop = stop
         self.cond = threading.Condition()
         self.chunks = deque()
+        self.rejected = deque()                                       # bad tails behind still-playable data
         self.bytes = 0
         self.in_total = 0
         self.last_ingest = None
@@ -1179,17 +1187,59 @@ class Reservoir:
                 self.waited += time.monotonic() - start
             if self.stop.is_set() or (not self.chunks and self.eof):
                 return None, 0
+            while self.rejected and self.in_total - self.bytes >= self.rejected[0][0]:
+                _, end, _ = self.rejected.popleft()
+                self.skip_to(end)
             if not self.chunks:
+                if self.dry_since is None:
+                    self.dry_since = time.monotonic()
                 return b"", self.in_total - self.bytes
             d = self.chunks.popleft()
-            if len(d) > PACE_SLICE:
-                self.chunks.appendleft(d[PACE_SLICE:])
-                d = d[:PACE_SLICE]
+            size = PACE_SLICE
+            if self.rejected:
+                size = min(size, self.rejected[0][0] - (self.in_total - self.bytes))
+            if len(d) > size:
+                self.chunks.appendleft(d[size:])
+                d = d[:size]
             self.bytes -= len(d)
             if not self.chunks:
                 self.dry_since = time.monotonic()
             self.cond.notify_all()
             return d, self.in_total - self.bytes
+
+    def reject_tail(self, offset, seconds, video_pid=None, source_start=0):
+        """Skip only this response's bad suffix when playout reaches it.
+        Leave absolute parser offsets intact across the handoff."""
+        with self.cond:
+            # PCR often sits inside a picture. Complete that picture up to
+            # the next video PES start, even if the release has passed the
+            # estimated cut. Do not retain anything from an all-bad input.
+            cursor = self.in_total - self.bytes
+            if video_pid is not None and max(offset, cursor) > source_start:
+                offset = self.video_boundary(max(offset, cursor), video_pid)
+            if offset <= self.in_total - self.bytes:
+                self.skip_to(self.in_total)
+                self.rejected.clear()
+            elif offset < self.in_total:
+                self.rejected.append((offset, self.in_total, seconds))
+            self.cond.notify_all()
+
+    def video_boundary(self, offset, pid):
+        pos = self.in_total - self.bytes
+        for chunk in self.chunks:
+            if pos + len(chunk) > offset:
+                for i in range(max(0, offset - pos), len(chunk) - 187, 188):
+                    if pos + i - offset > 2 * 1024 * 1024:
+                        return offset
+                    if (chunk[i] == 0x47 and chunk[i+1] & 0x40 and chunk[i+3] & 0x10
+                            and ((chunk[i+1] & 31) << 8 | chunk[i+2]) == pid):
+                        return pos + i
+            pos += len(chunk)
+        return offset
+
+    def rejected_seconds(self):
+        with self.cond:
+            return sum(seconds for _, _, seconds in self.rejected)
 
     def skip_to(self, offset):
         """Drop what is left before stream offset `offset`; it counts as
@@ -1211,6 +1261,7 @@ class Reservoir:
             if self.chunks:
                 self.dry_since = time.monotonic()
             self.chunks.clear()
+            self.rejected.clear()
             self.bytes = 0
             self.cond.notify_all()
 
@@ -1974,6 +2025,8 @@ class Pacer:
         rate = crate if crate is not None else self.reservoir.in_rate()
         released_s, pace_s = self.parser.positions(released_total)
         cush_pcr = None if released_s is None else self.parser.cum_pcr - released_s
+        if cush_pcr is not None and self.reservoir.rejected:
+            cush_pcr = max(0.0, cush_pcr - self.reservoir.rejected_seconds())
         cush = cush_pcr if cush_pcr is not None else self.reservoir.bytes / rate
         # More left than one slice since the last call: a flush. The content
         # it skipped was never released, so it is not charged.
@@ -3116,12 +3169,296 @@ class AnalysisTrace:
         self.last, self.media, self.waited = now, media, waited
 
 
+# Exact leading bytes of the verified 599.97s placeholder. The 1 KiB test
+# releases ordinary feeds early, and can never reject a stream on its own.
+PLACEHOLDER = {
+    1: "5c945c20f5e1810930c77b98a8abbbff51f1dc87135f918c3c4b4158116b288d",
+    8: "63be76423357fd3365bd1db92b50b810f331e7ab532a07ee645cf5cebc60629a",
+    32: "bb62f88a9e016e9e6ca3080b1bd53a5577795ef327da5198fd3f96e73e8c56bf",
+    128: "e0365de7fe20d4f6eae1c93cd3491aa2bbe895f8a29f47131c45b9aaba5d0fc6",
+}
+
+
+class ClipCheck:
+    def __init__(self, kib):
+        self.size = kib * 1024
+        self.prefix = bytearray()
+
+    def feed(self, data):
+        if self.prefix is None:
+            return data
+        self.prefix.extend(data)
+        if len(self.prefix) < 1024:
+            return b""
+        if hashlib.sha256(self.prefix[:1024]).hexdigest() == PLACEHOLDER[1]:
+            if len(self.prefix) < self.size:
+                return b""
+            if hashlib.sha256(self.prefix[:self.size]).hexdigest() == PLACEHOLDER[self.size // 1024]:
+                raise ValueError(f"known placeholder clip ({self.size // 1024} KiB match)")
+        result, self.prefix = bytes(self.prefix), None
+        return result
+
+
+class ContentState:
+    """One response, one FFmpeg media clock. Wall time only guards stale results."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.dark = self.still = self.quiet = None
+        self.audio_end = self.video_time = None
+        self.picture = None
+
+    def audio(self, pts, peak):
+        if self.audio_end is None or abs(pts - self.audio_end) > 0.05:
+            self.quiet = None
+        self.audio_end = pts + 0.25
+        if peak > -QUIET_DB:
+            self.quiet = None
+        elif self.quiet is None:
+            self.quiet = pts
+        return self.check()
+
+    def video(self, pts, height, avg, brightest, difference):
+        previous = self.video_time
+        if previous is None or not 0 < pts - previous <= 10 or self.picture[0] != height:
+            self.dark = self.still = None
+            previous = None
+        self.video_time = pts
+        if avg <= 19 and brightest <= 32:                             # limited range luma, black = 16
+            self.still = None
+            if self.dark is None:
+                self.dark = pts
+        else:
+            self.dark = None
+            if previous is None or difference > 0.25:
+                self.still = None
+            elif self.still is None:
+                self.still = previous
+        self.picture = (height, time.monotonic(), self.dark is not None, self.still is not None)
+        return self.check()
+
+    def check(self):
+        if self.quiet is None or self.video_time is None:
+            return None
+        end = min(self.audio_end, self.video_time)
+        for kind, since, limit in (("black", self.dark, BLACK_S), ("frozen", self.still, FROZEN_S)):
+            if limit and since is not None:
+                start = max(since, self.quiet)
+                if end - start >= limit:
+                    return kind, start, end - start
+        return None
+
+    def promotable(self, now):
+        picture = self.picture
+        if picture is None:
+            return False
+        height, seen, dark, still = picture
+        return (height >= PROMOTE_HEIGHT and now - seen <= 10
+                and not (BLACK_S and dark) and not (FROZEN_S and still))
+
+
+def content_cmd():
+    # Discard non-keyframes in the decoder, before scaling. FFmpeg emits the
+    # original height and thumbnail statistics, never raw frames, to Python.
+    return [
+        FFMPEG_BIN, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
+        "-filter_threads", "1", "-threads", "1", "-skip_frame", "nokey",
+        "-probesize", "400000", "-analyzeduration", "500000", "-protocol_whitelist", "pipe",
+        "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?",
+        "-vf", "showinfo@src=checksum=0,scale=64:36:flags=area:out_range=tv,format=yuv420p,"
+               "signalstats,metadata@pic=mode=print",
+        "-af", "aresample=8000,asetnsamples=n=2000,astats=metadata=1:reset=1:"
+               "measure_perchannel=none:measure_overall=Peak_level,"
+               "ametadata@vol=print:key=lavfi.astats.Overall.Peak_level",
+        "-fps_mode", "passthrough", "-f", "null", "-",
+    ]
+
+
+class ContentMonitor:
+    """Read a bounded copy of input in the background, with no provider socket."""
+
+    def __init__(self, alarm):
+        self.alarm = alarm
+        self.state = ContentState()
+        self.height = self.vpts = self.apts = None
+        self.stats = {}
+        self.done = threading.Event()
+        self.q = queue.Queue(maxsize=4096)
+        self.queued = 0
+        self.proc = None
+
+    def start(self):
+        try:
+            self.proc = subprocess.Popen(content_cmd(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE)
+        except OSError:
+            self.disable()
+            return
+        threading.Thread(target=self.write, daemon=True).start()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def disable(self):
+        if not self.done.is_set():
+            log("content: analyzer unavailable, continuing playback without promotion")
+        self.close()
+
+    def close(self):
+        self.done.set()
+        if self.proc is not None and self.proc.poll() is None:
+            with contextlib.suppress(OSError):
+                self.proc.kill()
+        with contextlib.suppress(queue.Full):
+            self.q.put_nowait(None)
+
+    def offer(self, data):
+        if self.done.is_set():
+            return
+        try:
+            if self.queued + len(data) > 32 * 1024 * 1024:
+                raise queue.Full
+            self.queued += len(data)
+            self.q.put_nowait(data)
+        except queue.Full:
+            # Do not splice disconnected samples into a continuous quiet period.
+            self.disable()
+
+    def write(self):
+        try:
+            with self.proc.stdin as pipe:
+                while not self.done.is_set():
+                    block = self.q.get()
+                    if block is None:
+                        break
+                    self.queued -= len(block)
+                    pipe.write(block)
+        except (OSError, ValueError):
+            self.disable()
+
+    def read(self):
+        try:
+            with self.proc.stderr as lines:
+                for raw in lines:
+                    if self.done.is_set():
+                        break
+                    result = self.parse(raw.decode("ascii", errors="ignore"))
+                    if result:
+                        self.done.set()  # expected shutdown after a positive match
+                        self.alarm(*result)
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        finally:
+            self.disable()
+            self.proc.wait()
+
+    def parse(self, line):
+        if line.startswith("[showinfo@src "):
+            match = re.search(r" s:\d+x(\d+) .*iskey:1", line)
+            if match:
+                self.height = int(match[1])
+        elif line.startswith("[ametadata@vol "):
+            if "pts_time:" in line:
+                self.apts = float(line.split("pts_time:", 1)[1].split()[0])
+            elif "lavfi.astats.Overall.Peak_level=" in line and self.apts is not None:
+                pts, self.apts = self.apts, None
+                return self.state.audio(pts, float(line.rsplit("=", 1)[1]))
+        elif line.startswith("[metadata@pic "):
+            if "pts_time:" in line:
+                self.vpts = float(line.split("pts_time:", 1)[1].split()[0])
+                self.stats = {}
+            elif "lavfi.signalstats." in line and self.vpts is not None:
+                key, _, value = line.split("lavfi.signalstats.", 1)[1].partition("=")
+                if key in ("YAVG", "YMAX", "YDIF"):
+                    self.stats[key] = float(value)
+                    if len(self.stats) == 3 and self.height:
+                        pts, self.vpts = self.vpts, None
+                        return self.state.video(pts, self.height, self.stats["YAVG"],
+                                                self.stats["YMAX"], self.stats["YDIF"])
+        return None
+
+
+def signal_content_cut(data, video_pid, audio_pid):
+    """Signal a new continuity counter after removing part of the old feed.
+    Adaptation-only packets preserve every byte of the incoming PES."""
+    pending = {video_pid, audio_pid} - {None}
+    markers = bytearray()
+    for i in range(0, len(data) - 187, 188):
+        if not pending:
+            break
+        pid = ((data[i+1] & 31) << 8) | data[i+2]
+        if data[i] == 0x47 and pid in pending and data[i+3] & 0x10:
+            cc = (data[i+3] - 1) & 15
+            markers.extend(bytes((0x47, pid >> 8, pid & 255, 0x20 | cc, 183, 0x80)) + b"\xff" * 182)
+            pending.remove(pid)
+    return bytes(markers) + data
+
+
 class SwitchingUpstream(Upstream):
     """The only media reader. Keep unverified replacement bytes out of the reservoir."""
 
     probe = None
     analysis_cut = None
     candidate = None
+    clip_check = None
+    monitor = None
+    content_cut = None
+    promotion_hold = None
+    mark_content_seam = False
+
+    def drain(self, r):
+        # Never compare different sources, including retries of the same URL.
+        self.clip_check = ClipCheck(CLIP_KIB) if CLIP_KIB in (8, 32, 128) else None
+        self.content_cut = None
+        self.promotion_hold = None
+        base, clock = self.reservoir.in_total, self.parser.cum_pcr
+        if BLACK_S or FROZEN_S or (PROMOTE_HEIGHT and self.rotation.failed):
+            self.monitor = ContentMonitor(lambda *args: self.bad_content(r, *args))
+        try:
+            super().drain(r)
+        finally:
+            if self.monitor is not None:
+                self.monitor.close()
+                self.monitor = None
+            if self.content_cut is not None:
+                # FFmpeg reports media time relative to this input. Use a
+                # small margin for A/V skew. Never cut an earlier response.
+                target = clock + max(0, self.content_cut - 0.5)
+                cut, cut_clock = base, clock
+                for offset, pcr, _ in self.parser.cush_marks.copy():
+                    if pcr > target:
+                        break
+                    if offset >= base:
+                        cut, cut_clock = offset, pcr
+                self.reservoir.reject_tail(cut, self.parser.cum_pcr - cut_clock, self.parser.video.pid, base)
+                self.mark_content_seam = True
+            self.clip_check = None
+
+    def bad_content(self, live, kind, start, duration):
+        with self.lock:
+            if (self.response is not live or self.force.is_set() or self.stop.is_set()
+                    or self.rotation.detached.is_set() or self.rotation.external):
+                return
+            self.content_cut = start
+            self.force.set()
+        log(f"failover: stream {self.rotation.current} {kind} and silent for {duration:.2f}s, skipping bad tail")
+        abort_read(live)
+
+    def promotion_allowed(self):
+        if not (BLACK_S or FROZEN_S or PROMOTE_HEIGHT):
+            return True
+        monitor = self.monitor
+        if (monitor is not None and not monitor.done.is_set()
+                and monitor.state.promotable(time.monotonic())):
+            return True
+        picture = monitor.state.picture if monitor is not None else None
+        height = picture[0] if picture else "unknown"
+        if self.promotion_hold != height:
+            log(f"failover: holding promotion of {self.rotation.current}, "
+                f"height={height} minimum={PROMOTE_HEIGHT}, awaiting eligible picture", stderr=False)
+            self.promotion_hold = height
+        return False
 
     def recovering(self, now):
         """Give a silent feed's first handoff time to finish, once per gap."""
@@ -3168,6 +3505,19 @@ class SwitchingUpstream(Upstream):
     def pass_on(self, data):
         if not data:
             return
+        if self.clip_check is not None:
+            try:
+                data = self.clip_check.feed(data)
+            except ValueError:
+                log(f"failover: stream {self.rotation.current} rejected, known {CLIP_KIB} KiB clip fingerprint")
+                raise
+            if not data:
+                return
+            self.clip_check = None
+        if self.monitor is not None and self.response is not None:
+            if self.monitor.proc is None and not self.monitor.done.is_set():
+                self.monitor.start()
+            self.monitor.offer(data)
         if self.analysis_cut is not None and self.analysis_cut is self.response:
             # A trickling source can still finish its last video PES. Switching
             # mid-picture produced decoder errors on the old feed's last frame.
@@ -3207,7 +3557,11 @@ class SwitchingUpstream(Upstream):
             elapsed = f" recovery={now - started:.2f}s" if started is not None else ""
             log(f"failover: usable video stream={self.rotation.current} probe_pcr={self.probe.cum_pcr:.2f}s"
                 f"{elapsed}", stderr=False)
-            data, self.pending, self.probe = bytes(self.pending), bytearray(), None
+            data = bytes(self.pending)
+            if self.mark_content_seam:
+                data = signal_content_cut(data, self.probe.video.pid, self.probe.audio.pid)
+                self.mark_content_seam = False
+            self.pending, self.probe = bytearray(), None
             super().pass_on(data)
             self.rotation.needs_probe = False
             if self.rotation.failed:
@@ -3218,7 +3572,8 @@ class SwitchingUpstream(Upstream):
             super().pass_on(data)
             if (self.candidate is not None and self.response is not None
                     and not self.force.is_set() and not self.stop.is_set()
-                    and self.candidate.healthy(time.monotonic(), self.parser)):
+                    and self.candidate.healthy(time.monotonic(), self.parser)
+                    and self.promotion_allowed() and not self.force.is_set()):
                 self.candidate = None
                 self.rotation.confirmed()
 

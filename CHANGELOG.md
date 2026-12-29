@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.14.0] — 2026-12-28
+
+- Automatic failover recognizes the known placeholder by its opening bytes. It can skip black or frozen keyframes accompanied by sustained silence while keeping earlier buffered video.
+- Added configurable clip matching, picture and silence thresholds, and a 540-pixel minimum height for promotion. Lower-resolution backups remain available for playback.
+- Regenerate the failover profile after upgrading to activate the checks.
+
 ## [6.13.0] — 2026-12-23
 
 The log says when the provider sends a looping notice instead of the channel, and `RESV_DECODE_MONITOR` sees HEVC. Log-only: what reaches the player does not change. No new tunables.

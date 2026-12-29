@@ -381,12 +381,32 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
     ]
     assert shlex.split(profile.parameters) == [
         "RESV_FAILOVER=1", "RESV_CHANNEL_ID={channelId}",
-        "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", "RESV_RESERVE_WAIT_S=0", *expected,
+        "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", "RESV_RESERVE_WAIT_S=0",
+        "RESV_CLIP_KIB=32", "RESV_BLACK_S=10", "RESV_FROZEN_S=20", "RESV_QUIET_DB=55",
+        "RESV_PROMOTE_HEIGHT=540", *expected,
     ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
     assert box.profiles == [profile]
     assert profile.command == "/usr/bin/env"
     assert shlex.split(profile.parameters) == expected
+
+
+def test_content_profile_settings(box):
+    plugin = box.load()
+    key = box.dir / "dispatcharr.key"
+    key.write_text("test-value")
+    key.chmod(0o600)
+    settings = dict(clip_kib=128, black_s="0", frozen_s=35, quiet_db=67, promote_height=720)
+    assert settings.keys() <= {f["id"] for f in plugin.fields if f["type"] == "number"}
+    run(plugin, "generate_profile", automatic_failover=True, **settings)
+    old = box.profiles[0].parameters
+    for field, value in settings.items():
+        assert f"RESV_{field.upper()}={value} " in old
+    for field, value in (("clip_kib", 17), ("black_s", None), ("black_s", -1), ("quiet_db", False),
+                         ("promote_height", "540 RESV_TARGET_S=1"), ("frozen_s", 2.5)):
+        with pytest.raises(RuntimeError, match="whole number"):
+            run(plugin, "generate_profile", automatic_failover=True, **{field: value})
+        assert box.profiles[0].parameters == old
 
 
 @pytest.mark.parametrize("failover", [True, False])

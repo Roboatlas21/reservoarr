@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.13.0"
+    version = "6.14.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -45,6 +45,19 @@ class Plugin:
     src_script = plugin_dir / "reservoarr.py"
     target_default = 60
     reserve_wait_default = "0"
+    content_options = (
+        ("clip_kib", "Known clip match (KiB)", 32, (0, 8, 32, 128),
+         "Reject the verified 10-minute placeholder at the start of a feed. Choose 8, 32 or 128 KiB. Zero disables it."),
+        ("black_s", "Black picture with silence (seconds)", 10, range(601),
+         "Switch after this many seconds of black keyframes and silent audio. Zero disables this check."),
+        ("frozen_s", "Frozen picture with silence (seconds)", 20, range(601),
+         "Switch after this many seconds of still keyframes and silent audio. Zero disables this check."),
+        ("quiet_db", "Silence threshold (dB below full scale)", 55, range(1, 101),
+         "55 means audio peaks at or below -55 dBFS count as silence. Higher numbers require quieter audio."),
+        ("promote_height", "Minimum height for promotion (pixels)", 540, range(4321),
+         "Lower or unknown resolutions can play as backups. Zero disables the height requirement. "
+         "Save and run Generate Stream Profile to apply these automatic failover settings."),
+    )
     reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",
                             "1.5": "1.5 seconds", "2": "2 seconds"}
 
@@ -113,6 +126,8 @@ class Plugin:
                                "reserve on a fresh tune. Off keeps the normal prefill and your buffer target. "
                                "Run Generate Stream Profile to apply changes.",
             },
+            *[{"id": key, "label": label, "type": "number", "default": default, "description": description}
+              for key, label, default, _, description in self.content_options],
             {
                 "id": "next_steps",
                 "label": "After you click Generate",
@@ -348,6 +363,18 @@ class Plugin:
             if not isinstance(wait, str) or wait not in self.reserve_wait_options:
                 return {"status": "error",
                         "message": "Choose an Extra startup wait from Off to 2 seconds, then generate again."}
+            content = []
+            for field, label, default, allowed, _ in self.content_options:
+                value = self.settings.get(field, default)
+                try:
+                    number = float(value)
+                except (ValueError, TypeError, OverflowError):
+                    number = -1.0
+                if isinstance(value, bool) or not number.is_integer() or int(number) not in allowed:
+                    choices = ("0, 8, 32 or 128" if field == "clip_kib"
+                               else f"{allowed.start} to {allowed.stop - 1}")
+                    return {"status": "error", "message": f"{label} requires a whole number ({choices})."}
+                content.append(f"RESV_{field.upper()}={int(number)}")
             key = Path(self.dst_dir) / "dispatcharr.key"
             try:
                 mode = key.stat().st_mode
@@ -360,6 +387,7 @@ class Plugin:
             defaults["parameters"] = ("RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} "
                                       + "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key "
                                       + f"RESV_RESERVE_WAIT_S={wait} "
+                                      + " ".join(content) + " "
                                       + defaults["parameters"])
         if existing:
             if existing.locked:

@@ -15,12 +15,30 @@ Use a Linux Dispatcharr installation with a local API, the `{channelId}` input p
 
 **Extra startup wait (seconds)** offers Off (default), 0.5, 1, 1.5 and 2 seconds. Off sets `RESV_RESERVE_WAIT_S=0` and keeps the normal prefill without waiting for the target. The option has no effect with automatic failover disabled.
 
-After changing either setting, save and generate the profile again. The change takes effect on the next fresh channel session. On an upgrade, an existing 30-second profile stays at 30 until you regenerate it. Enter 30 before regenerating to keep that value.
+After changing any setting, save and generate the profile again. The change takes effect on the next fresh channel session. An existing manual profile keeps its previous behavior until these options are supplied.
+
+## Picture checks and promotion
+
+The following settings apply with automatic failover enabled. Zero disables the corresponding check or the minimum height. The silence threshold accepts values from 1 to 100.
+
+| Plugin setting | Default | Profile variable | Effect |
+| --- | ---: | --- | --- |
+| Known clip match (KiB) | 32 | `RESV_CLIP_KIB` | Reject the verified 599.97-second placeholder before playback. Values are 0, 8, 32 or 128. |
+| Black picture with silence (seconds) | 10 | `RESV_BLACK_S` | Require overlapping black keyframes and silent audio for 1 to 600 seconds. |
+| Frozen picture with silence (seconds) | 20 | `RESV_FROZEN_S` | Require an unchanged nonblack picture and silent audio for 1 to 600 seconds. |
+| Silence threshold (dB below full scale) | 55 | `RESV_QUIET_DB` | 55 means the measured audio peaks must stay at or below −55 dBFS. |
+| Minimum height for promotion (pixels) | 540 | `RESV_PROMOTE_HEIGHT` | Require a measured video height of at least this many pixels before saving the order. Maximum 4320. |
+
+The first KiB screens out ordinary feeds. Only a matching SHA-256 fingerprint over the configured prefix rejects a feed. The signature is specific to the original transport bytes. Re-encoding or repackaging changes it.
+
+One background FFmpeg process reads a bounded copy of the incoming packets. It decodes keyframes, checks brightness and movement at 64×36 and compares those timestamps with quarter-second audio peaks. No second provider connection is opened. The checks use media time, so a burst can reveal a problem before the player reaches it. Missing audio evidence does not count as silence. On a match the worker requests the next source and skips the estimated bad part still in the reservoir. Already released video can still reach the player.
+
+The checks sample pictures. A change between keyframes can be missed, long keyframe intervals can delay detection and a deliberately still, silent broadcast can trigger a switch. Slow or unavailable analysis leaves playback running and prevents unverified promotion. A low-resolution backup can keep playing. The worker leaves the saved order alone until a healthy, eligible replacement is confirmed.
 
 For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example uses a 60-second target, a 12-second dry exit, AAC and audio gap filling.
 
 ```text
-RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
+RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_CLIP_KIB=32 RESV_BLACK_S=10 RESV_FROZEN_S=20 RESV_QUIET_DB=55 RESV_PROMOTE_HEIGHT=540 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
 ```
 
 | Profile option | Default | Meaning |
