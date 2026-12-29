@@ -600,6 +600,82 @@ def test_startup_deadline_never_slides(resv, startup, monkeypatch, window, grace
     resv.abort_read.assert_called_once_with(up.response)
 
 
+def test_tsn1_late_burst_while_video_keeps_playing(resv, startup):
+    up, _, _, watch = startup
+    # PCR progression from the TSN1 slowdown, then slow playback until
+    # the delayed burst. Video times model the same moving clock.
+    observed = [3.22, 3.52, 3.72, 3.82, 4, 4.32, 5.02, 5.72, 6.22, 6.72, 7.02,
+                7.42, 7.72, 8, 8.22, 8.62, 9.22, 9.92, 10.22, 10.42, 10.72, 11.22]
+
+    def tick(now):
+        idx = round((now - 2) * 2)
+        pcr = observed[idx] if idx < len(observed) else 11.22 + (now - 12.5) * .75
+        if now >= 18.5:
+            pcr += 24
+            up.cushion = (18, 0, now)
+            if up.startup:
+                up.startup.measure(SimpleNamespace(released_s=12, cush=18), 0)
+        up.parser.cum_pcr = pcr
+        up.parser.video.last = round(90000 * pcr)
+        up.rotation.last_write = now - .05
+
+    trace = watch(tick, prefill=1.5, until=19)
+    assert trace.count("reason=adaptive ") == 1
+    assert "media_rate=" in trace and "adaptive_cap=20s" in trace
+    assert "reason=reserve_ready" in trace
+    assert "decision=switch" not in trace and up.startup is None
+    resv.abort_read.assert_not_called()
+
+
+@pytest.mark.parametrize(("fault", "expected", "reason"), [
+    ("deadline", 12, "adaptive_elapsed"),
+    ("buffering", 7, "buffering"),
+    ("no_output", 7.5, "output_idle"),
+    ("no_video", 7, "media_slow"),  # the periodic check ends the extension before switch confirmation
+    ("stuck_video", 7.5, "media_slow"),
+    ("stuck_pcr", 7.5, "media_slow"),
+    ("disabled", 6, "recovery_elapsed"),
+    ("too_slow", 6, "recovery_elapsed"),
+])
+def test_adaptive_startup_is_bounded_and_requires_progress(resv, startup, fault, expected, reason):
+    up, state, clock, watch = startup
+    resv.STARTUP_ADAPTIVE_S = 0 if fault == "disabled" else 12
+    resv.STARTUP_IDLE_MS = 1000
+    resv.STARTUP_RATE_PCT = 80 if fault == "too_slow" else 50
+
+    def tick(now):
+        if fault != "no_output" or now < 7:
+            up.rotation.last_write = now
+        if fault != "stuck_pcr" or now < 7:
+            up.parser.cum_pcr = 2 + now * .7
+        if fault != "stuck_video" or now < 7:
+            up.parser.video.last = round(now * .7 * 90000)
+        if now >= 7:
+            if fault == "buffering":
+                state.update(state="buffering", cushion_remaining=0)
+            if fault == "no_video":
+                up.parser.video.last = None
+
+    trace = watch(tick, until=15)
+    assert ("reason=adaptive " in trace) == (expected > 6)
+    assert f"reason={reason}" in trace and "decision=switch" in trace
+    assert clock.now == pytest.approx(expected)
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+def test_startup_media_rate_wrap_and_reordered_video(resv, parser):
+    protection = resv.StartupProtection()
+    parser.video.last = (1 << 33) - 45000
+    assert protection.media_rate(0, parser) == 0
+    parser.cum_pcr += 1
+    parser.video.last = 45000
+    assert protection.media_rate(1, parser) == pytest.approx(1)
+    parser.video.last = (1 << 33) - 90000
+    parser.cum_pcr += 1
+    assert protection.media_rate(2, parser) == 0
+    assert protection.progress == 1
+
+
 def test_startup_uses_last_output_for_timeout_even_when_input_continues(resv, startup):
     up, _, clock, watch = startup
     up.rotation.last_write = 0.12

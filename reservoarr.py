@@ -201,12 +201,16 @@ RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 0.0))        # extra wa
 PROMOTE_S = env_num("RESV_PROMOTE_S", 30.0, above=True)
 PROMOTE_REFILLS = env_num("RESV_PROMOTE_REFILLS", 4, int, low=1)
 PROMOTE_GAP_S = env_num("RESV_PROMOTE_GAP_S", 8.0, above=True)
+PROMOTE_RESERVE_S = min(120, env_num("RESV_PROMOTE_RESERVE_S", 10, int))
 PROMOTE_RECOVERY_MS = env_num("RESV_PROMOTE_RECOVERY_MS", 2000, int)
 PROMOTE_DEFICIT_MS = min(PROMOTE_RECOVERY_MS, env_num("RESV_PROMOTE_DEFICIT_MS", 500, int))
 PROMOTE_TREND_MS = env_num("RESV_PROMOTE_TREND_MS", 300, int)
 PROMOTE_DECLINES = env_num("RESV_PROMOTE_DECLINES", 4, int, low=1)
 STARTUP_WINDOW_S = min(30, env_num("RESV_STARTUP_WINDOW_S", 10, int))
 STARTUP_RECOVERY_S = min(4, env_num("RESV_STARTUP_RECOVERY_S", 3, int))
+STARTUP_ADAPTIVE_S = min(30, env_num("RESV_STARTUP_ADAPTIVE_S", 20, int))
+STARTUP_IDLE_MS = min(3000, env_num("RESV_STARTUP_IDLE_MS", 1500, int, low=100))
+STARTUP_RATE_PCT = min(100, env_num("RESV_STARTUP_RATE_PCT", 50, int, low=1))
 # The failover plugin supplies the defaults. Existing hand-written profiles
 # keep their previous behaviour until they explicitly enable each check.
 SILENCE_S = env_num("RESV_SILENCE_S", 0, int)
@@ -3154,7 +3158,9 @@ class BackupHealth:
 
     def reset(self, now, parser):
         self.ready_reported = False
-        self.start = self.recovered = self.group = now
+        self.start = self.recovered = self.group = self.progress = now
+        self.gap_held = False
+        self.reserve = None
         self.pts = self.last_pts = parser.video.last
         self.pcr = self.last_pcr = parser.cum_pcr
         self.counters = self.errors(parser)
@@ -3178,9 +3184,11 @@ class BackupHealth:
     def report(self, now, action, reason):
         drop = self.reserve_drop_ms()
         trend = "unknown" if drop is None else f"{drop:.1f}"
+        reserve = "unknown" if self.reserve is None else f"{self.reserve:.2f}s"
         log(f"failover: promotion {action} stream={self.stream_id} reason={reason} "
             f"age={now - self.start:.2f}s refills={self.refills}/{PROMOTE_REFILLS} "
             f"gap={now - self.recovered:.2f}s last_refill_gap={self.refill_gap:.2f}s deficit={self.deficit:.3f}s "
+            f"reserve={reserve} reserve_floor={PROMOTE_RESERVE_S}s media_gap={now - self.progress:.2f}s "
             f"declines={self.declines}/{PROMOTE_DECLINES} reserve_peaks={len(self.reserves)} "
             f"reserve_drop_ms_30s={trend} trend_limit_ms={PROMOTE_TREND_MS}", stderr=False)
 
@@ -3236,6 +3244,7 @@ class BackupHealth:
         # Count a boundary refill only once in a window of regular bursts.
         while self.reserves and now - self.reserves[0][0] >= PROMOTE_S:
             self.reserves.popleft()
+        self.reserve = reserve
         self.deficit = max(0.0, self.peaks[0][1] - lead)
         counters = self.errors(parser)
         if counters != self.counters:
@@ -3244,8 +3253,19 @@ class BackupHealth:
             return self.restart(now, parser, reason)
         if pts is None or self.pts is None:
             return self.restart(now, parser, "missing-video-pts")
+        # Test the previous progress time BEFORE accepting a catch-up packet.
+        # A full reservoir cannot excuse a stopped video or transport clock.
+        if now - self.progress > PROMOTE_GAP_S:
+            return self.restart(now, parser, "media-gap")
         if now - self.recovered > PROMOTE_GAP_S:
-            return self.restart(now, parser, "recovery-gap")
+            if (not PROMOTE_RESERVE_S or reserve is None or reserve < PROMOTE_RESERVE_S
+                    or self.refills < PROMOTE_REFILLS or len(self.reserves) < 2):
+                return self.restart(now, parser, "recovery-gap")
+            # Keep the evidence, including any downward trend. This is not
+            # a refill. All saving checks below still apply on recovery.
+            if not self.gap_held:
+                self.report(now, "held", "reserve-protected")
+                self.gap_held = True
         # Ignore duplicate samples and reordered pictures. A stalled clock
         # cannot refresh the gap timer, even with packets still arriving.
         if pcr <= self.last_pcr or not 0 < (pts - self.last_pts) % (1 << 33) < (1 << 32):
@@ -3254,7 +3274,11 @@ class BackupHealth:
         video = ((pts - self.pts) % (1 << 33)) / 90000
         if abs(video - advanced) > 1:
             return self.restart(now, parser, "video-clock-drift")
+        self.progress = now
         if self.deficit <= PROMOTE_RECOVERY_MS / 1000 + 1e-6:
+            if self.gap_held:
+                self.report(now, "resumed", "refill-recovered")
+                self.gap_held = False
             self.refill(now, lead, reserve)
 
         if self.deficit > PROMOTE_DEFICIT_MS / 1000 + 1e-6:
@@ -3583,6 +3607,30 @@ class StartupProtection:
         self.deferred = None
         self.usable = 0.0
         self.filled = False
+        self.extended = False
+        self.samples = deque()
+        self.progress = -math.inf
+
+    def media_rate(self, now, parser):
+        # Check both clocks. A socket trickle, repeated timestamps or
+        # FFmpeg writing queued audio alone cannot earn extra time.
+        pts = parser.video.last
+        if pts is None:
+            self.samples.clear()
+            return 0.0
+        pcr = parser.cum_pcr
+        if self.samples:
+            _, old_pcr, old_pts = self.samples[-1]
+            if pcr > old_pcr and 0 < (pts - old_pts) % (1 << 33) < (1 << 32):
+                self.progress = now
+        self.samples.append((now, pcr, pts))
+        while len(self.samples) > 1 and now - self.samples[1][0] >= 3:
+            self.samples.popleft()
+        t, base, first = self.samples[0]
+        video = (pts - first) % (1 << 33)
+        if now - t < 1 or video >= 1 << 32:
+            return 0.0
+        return max(0.0, min(pcr - base, video / 90000) / (now - t))
 
     def measure(self, level, start_s):
         # Latch even a short peak between polls. The unpaced head start
@@ -3598,8 +3646,11 @@ class StartupProtection:
     def next_poll(self, last_write):
         if self.deferred is None:
             return 0.5
-        deadline = min(self.started + STARTUP_WINDOW_S, self.deferred + STARTUP_RECOVERY_S,
-                       last_write + 4.0)
+        if self.extended:
+            deadline = min(self.started + STARTUP_ADAPTIVE_S, last_write + STARTUP_IDLE_MS / 1000)
+        else:
+            deadline = min(self.started + STARTUP_WINDOW_S, self.deferred + STARTUP_RECOVERY_S,
+                           last_write + 4.0)
         return max(0.05, min(0.5, deadline - time.monotonic()))
 
     def observe(self, up, loss, *, confirmed=False):
@@ -3614,12 +3665,10 @@ class StartupProtection:
         # Keep the original deadline until the feed has actually rebuilt reserve.
         usable = max(0.0, min(reserve, self.usable))
         recovered = self.deferred is not None and usable >= 0.5 and loss <= 0.1 + 1e-6
+        rate = self.media_rate(now, up.parser)
+        expired = age >= STARTUP_WINDOW_S or (self.deferred is not None and held >= STARTUP_RECOVERY_S)
         if self.filled:
             reason = "reserve_ready"
-        elif age >= STARTUP_WINDOW_S:
-            reason = "window_elapsed"
-        elif self.deferred is not None and held >= STARTUP_RECOVERY_S:
-            reason = "recovery_elapsed"
         elif confirmed and not up.dispatch_active:
             reason = "buffering"
         elif confirmed and (up.parser.video.last is None or idle is None):
@@ -3628,24 +3677,41 @@ class StartupProtection:
             reason = "output_idle"
         elif recovered:
             reason = "recovered"
+        elif expired:
+            # Only extend an existing deferral. Neither an improvement nor
+            # another confirmation moves the absolute cap from the first open.
+            reason = "window_elapsed" if age >= STARTUP_WINDOW_S else "recovery_elapsed"
+            if self.deferred is not None and age < STARTUP_ADAPTIVE_S:
+                idle_limit = STARTUP_IDLE_MS / 1000
+                if idle is None or idle >= idle_limit:
+                    if self.extended:
+                        reason = "output_idle"
+                elif now - self.progress >= idle_limit or rate * 100 + 1e-6 < STARTUP_RATE_PCT:
+                    if self.extended:
+                        reason = "media_slow"
+                elif self.extended:
+                    return True
+                else:
+                    self.extended = True
+                    reason = "adaptive"
+            elif self.extended:
+                reason = "adaptive_elapsed"
         elif not confirmed:
             return False
         else:
-            # Keep half a second for the last packet and another half for
-            # jitter before Dispatcharr's five-second timeout. Never slide
-            # the recovery deadline forward on another confirmation.
             if self.deferred is not None:
                 return True
             self.deferred = now
             reason = "defer"
-        if reason != "defer":
+        if reason not in ("defer", "adaptive"):
             up.startup = None
         pipe = "n/a" if idle is None else f"{idle:.2f}s"
         log(f"failover: startup stream={up.rotation.current} reason={reason} "
             f"age={age:.2f}s held={held:.2f}s reserve={reserve:.2f}s usable={usable:.2f}s "
-            f"loss={loss:.2f}s pipe_idle={pipe}",
+            f"loss={loss:.2f}s pipe_idle={pipe} media_rate={rate:.2f}x "
+            f"adaptive_cap={STARTUP_ADAPTIVE_S}s idle_limit={STARTUP_IDLE_MS}ms min_rate={STARTUP_RATE_PCT}%",
             stderr=False)
-        return reason == "defer"
+        return reason in ("defer", "adaptive")
 
 
 class SwitchingUpstream(Upstream):
@@ -3826,7 +3892,8 @@ class SwitchingUpstream(Upstream):
             if self.rotation.failed:
                 self.candidate = BackupHealth(time.monotonic(), self.parser, self.rotation.current)
                 log(f"failover: provisional stream {self.rotation.current}, checking {PROMOTE_S:g}s of delivery "
-                    f"refills={PROMOTE_REFILLS} max_gap={PROMOTE_GAP_S:g}s recovery={PROMOTE_RECOVERY_MS}ms "
+                    f"refills={PROMOTE_REFILLS} max_gap={PROMOTE_GAP_S:g}s reserve_floor={PROMOTE_RESERVE_S}s "
+                    f"recovery={PROMOTE_RECOVERY_MS}ms "
                     f"max_deficit={PROMOTE_DEFICIT_MS}ms trend_limit_ms={PROMOTE_TREND_MS} "
                     f"max_declines={PROMOTE_DECLINES}", stderr=False)
         else:

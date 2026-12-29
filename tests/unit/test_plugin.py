@@ -384,9 +384,10 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
         "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", "RESV_RESERVE_WAIT_S=0",
         "RESV_SILENCE_S=20", "RESV_BLACK_S=10", "RESV_FROZEN_S=20", "RESV_QUIET_DB=55",
         "RESV_PROMOTE_HEIGHT=540", "RESV_PROMOTE_S=30", "RESV_PROMOTE_REFILLS=4", "RESV_PROMOTE_GAP_S=8",
-        "RESV_PROMOTE_RECOVERY_MS=2000", "RESV_PROMOTE_DEFICIT_MS=500", "RESV_PROMOTE_TREND_MS=300",
+        "RESV_PROMOTE_RESERVE_S=10", "RESV_PROMOTE_RECOVERY_MS=2000", "RESV_PROMOTE_DEFICIT_MS=500", "RESV_PROMOTE_TREND_MS=300",
         "RESV_PROMOTE_DECLINES=4",
-        "RESV_STARTUP_WINDOW_S=10", "RESV_STARTUP_RECOVERY_S=3", *expected,
+        "RESV_STARTUP_WINDOW_S=10", "RESV_STARTUP_RECOVERY_S=3", "RESV_STARTUP_ADAPTIVE_S=20",
+        "RESV_STARTUP_IDLE_MS=1500", "RESV_STARTUP_RATE_PCT=50", *expected,
     ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
     assert box.profiles == [profile]
@@ -426,8 +427,10 @@ def test_promotion_limits_allow_zero(box):
     key = box.dir / "dispatcharr.key"
     key.write_text("test-value")
     key.chmod(0o600)
-    run(plugin, "generate_profile", automatic_failover=True, promote_deficit_ms=0, promote_trend_ms=0)
+    run(plugin, "generate_profile", automatic_failover=True, promote_deficit_ms=0, promote_trend_ms=0,
+        promote_reserve_s=0, startup_adaptive_s=0)
     args = shlex.split(box.profiles[0].parameters)
+    assert "RESV_PROMOTE_RESERVE_S=0" in args and "RESV_STARTUP_ADAPTIVE_S=0" in args
     assert "RESV_PROMOTE_DEFICIT_MS=0" in args and "RESV_PROMOTE_TREND_MS=0" in args
 
 
@@ -438,7 +441,9 @@ def test_content_profile_settings(box):
     key.chmod(0o600)
     settings = dict(silence_s=31, black_s="0", frozen_s=35, quiet_db=67, promote_height=720, promote_s=45,
                     promote_refills=7, promote_gap_s=9, promote_recovery_ms="800", promote_deficit_ms=250,
-                    promote_trend_ms="225", promote_declines=3, startup_window_s="15", startup_recovery_s=2)
+                    promote_trend_ms="225", promote_declines=3, promote_reserve_s=12,
+                    startup_window_s="15", startup_recovery_s=2, startup_adaptive_s=25,
+                    startup_idle_ms="1100", startup_rate_pct=65)
     assert settings.keys() <= {f["id"] for f in plugin.fields if f["type"] == "number"}
     run(plugin, "generate_profile", automatic_failover=True, **settings)
     old = box.profiles[0].parameters
@@ -449,6 +454,10 @@ def test_content_profile_settings(box):
                          ("promote_refills", 0), ("promote_gap_s", 31), ("promote_recovery_ms", 3001),
                          ("promote_deficit_ms", -1), ("promote_deficit_ms", 3001), ("promote_declines", False),
                          ("promote_trend_ms", -1), ("promote_trend_ms", 30001), ("promote_trend_ms", 0.5),
+                         ("promote_reserve_s", -1), ("promote_reserve_s", 121),
+                         ("startup_adaptive_s", 31), ("startup_adaptive_s", -1),
+                         ("startup_idle_ms", 99), ("startup_idle_ms", 3001),
+                         ("startup_rate_pct", 0), ("startup_rate_pct", 101),
                          ("startup_window_s", 31), ("startup_recovery_s", 5), ("startup_recovery_s", -1)):
         with pytest.raises(RuntimeError, match="whole number"):
             run(plugin, "generate_profile", automatic_failover=True, **{field: value})

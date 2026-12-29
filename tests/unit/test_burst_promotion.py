@@ -154,6 +154,68 @@ def test_late_recovery_restarts_even_if_caught_up(check, parser):
     assert send(check, parser, 68)
 
 
+@pytest.mark.parametrize("deficit", [3.3085, 4.8583])
+def test_tsn1_late_refill_preserves_observation_without_waiving_checks(resv, check, parser, monkeypatch, deficit):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda msg, **kw: logs.append(msg))
+    resv.PROMOTE_S = 300
+    for t in range(6, 295, 6):
+        assert not send(check, parser, t, reserve=23)
+    count = check.refills
+    for t in (299, 303, 304):
+        assert not send(check, parser, t, t - deficit, reserve=20)
+    assert check.start == 0 and check.refills == count and check.recovered == 294
+    assert check.gap_held
+    assert not send(check, parser, 305, 304.4, reserve=22.4)
+    assert not check.gap_held
+    assert send(check, parser, 305.1, 305.1, reserve=23)
+    assert sum("reason=reserve-protected" in m for m in logs) == 1
+    assert sum("reason=refill-recovered" in m for m in logs) == 1
+    assert any("reserve=20.00s reserve_floor=10s" in m and "media_gap=" in m for m in logs)
+
+
+@pytest.mark.parametrize(("floor", "reserve", "kept"), [
+    (10, 10, True), (10, 9.999, False), (25, 20, False), (0, 60, False), (10, None, False),
+])
+def test_configurable_reserve_floor_on_late_refill(resv, check, parser, floor, reserve, kept):
+    resv.PROMOTE_RESERVE_S = floor
+    for t in (6, 12, 18, 24):
+        assert not send(check, parser, t)
+    assert not send(check, parser, 30, 26)
+    assert not send(check, parser, 33, 29, reserve=reserve)
+    assert (check.start == 0) == kept
+    assert check.gap_held == kept
+
+
+@pytest.mark.parametrize("fault", ["loss", "pcr", "video", "drain", "missing"])
+def test_reserve_never_excuses_a_fault_during_a_late_refill(check, parser, fault):
+    for t in (6, 12, 18, 24):
+        assert not send(check, parser, t)
+    assert not send(check, parser, 29, 26)
+    assert not send(check, parser, 33, 30)
+    assert check.gap_held
+    if fault == "loss":
+        parser.cc_errors += 1
+        assert not send(check, parser, 34)
+    elif fault == "missing":
+        assert not send(check, parser, 34, reserve=None)
+    elif fault == "drain":
+        assert not send(check, parser, 34, reserve=8)
+    else:
+        for now in range(34, 43):
+            assert not send(check, parser, now, 30 if fault == "pcr" else now, 30 if fault == "video" else now)
+    assert check.start >= 34 and not check.reserves and not check.gap_held
+
+
+def test_late_refill_with_shrinking_reserve_cannot_promote(check, parser):
+    for t in (6, 12, 18, 24):
+        assert not send(check, parser, t, reserve=30 - .1 * t)
+    assert not send(check, parser, 30, 27, reserve=25)
+    assert not send(check, parser, 33, 30, reserve=25)
+    assert not send(check, parser, 34, 34, reserve=26)
+    assert check.start == 0 and check.deficit == 0 and check.reserve_drop_ms() > 300
+
+
 def test_clock_progress_alone_is_not_recovery(check, parser):
     for n in range(1, 9):
         assert not send(check, parser, n, n * .1)

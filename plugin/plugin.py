@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.17.0"
+    version = "6.18.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -61,7 +61,10 @@ class Plugin:
         ("promote_refills", "Minimum refills for promotion", 4, range(1, 61),
          "Require 1 to 60 separate recoveries. Steady feeds count at most once per second."),
         ("promote_gap_s", "Maximum gap between recoveries (seconds)", 8, range(1, 31),
-         "Restart observation if delivery fails to catch up within 1 to 30 seconds. This does not delay failover."),
+         "Restart if the video or transport clock stops advancing for longer than this. Choose 1 to 30 seconds."),
+        ("promote_reserve_s", "Reserve to preserve promotion observation (seconds)", 10, range(121),
+         "When a refill is late, preserve history if both clocks advance and this much video remains. "
+         "Choose 1 to 120 seconds. Zero always restarts observation on a late refill."),
         ("promote_recovery_ms", "Refill tolerance (milliseconds)", 2000, range(3001),
          "Count a refill when the feed is this close to its best delivery level. Choose 0 to 3000 ms."),
         ("promote_deficit_ms", "Maximum deficit at promotion (milliseconds)", 500, range(3001),
@@ -71,12 +74,19 @@ class Plugin:
          "Choose 0 to 30000 ms. Zero requires a flat or growing reserve."),
         ("promote_declines", "Consecutive falling peaks blocking promotion", 4, range(1, 31),
          "Hold promotion after 1 to 30 successively lower refill peaks."),
-        ("startup_window_s", "Startup protection window (seconds)", 10, range(31),
+        ("startup_window_s", "Initial startup protection window (seconds)", 10, range(31),
          "Allow a slow first burst to recover during the first 0 to 30 seconds of a tune. "
-         "Ends at 5 seconds of usable reserve. Zero disables startup protection."),
+         "Only a slowdown deferred in this window can get extra time. Zero disables startup protection."),
         ("startup_recovery_s", "Startup recovery allowance (seconds)", 3, range(5),
          "Allow 0 to 4 seconds once for a confirmed slowdown while video is playing. "
-         "This adds no tune delay. Zero disables startup protection. "
+         "This adds no tune delay. Zero disables startup protection."),
+        ("startup_adaptive_s", "Adaptive startup limit from tune (seconds)", 20, range(31),
+         "Allow an existing deferral to continue while video progresses and output remains active. "
+         "Absolute limit from the start of the tune, up to 30 seconds. Zero disables the extension."),
+        ("startup_idle_ms", "Maximum output or media idle time during extension (milliseconds)", 1500, range(100, 3001),
+         "End the extension after this much time without output or advancing media. Choose 100 to 3000 ms."),
+        ("startup_rate_pct", "Minimum media rate during extension (percent)", 50, range(1, 101),
+         "Require video and transport clocks to advance at 1 to 100 percent of real time over roughly three seconds. "
          "Save and run Generate Stream Profile to apply these automatic failover settings."),
     )
     reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",

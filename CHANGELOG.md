@@ -2,6 +2,13 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.18.0] — 2026-12-29
+
+- Preserve backup observation during late refills with enough usable video and advancing clocks. Keep the existing delivery, trend and content checks for saving priorities.
+- Extend an existing startup deferral only while media and output continue. The default limit is 20 seconds from tune, with no extra startup wait.
+- Expose the reserve floor, startup cap, idle limit and minimum media rate in the plugin. Log protected gaps, recovery, clock stalls and startup decisions.
+
+
 ## [6.17.0] — 2026-12-29
 
 - Raise the default delivery deficit at promotion from 300 to 500 ms so a healthy burst can qualify with a little more timing variation.
