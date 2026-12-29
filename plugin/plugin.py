@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.19.0"
+    version = "6.20.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -90,6 +90,15 @@ class Plugin:
          "Start counting only after the promotion observation period has passed."),
         ("promote_stable_max_s", "Maximum time between stable refills (seconds)", 60, range(1, 601),
          "Discard older evidence. The next eligible refill can start a new pair."),
+        ("promote_shadow_s", "Log-only reserve history (seconds)", 600, range(1801),
+         "Compare a second reserve trend at promotion without changing source order or wait time. "
+         "Keep up to 1800 seconds of completed peaks. Zero turns off the comparison."),
+        ("promote_shadow_min_ms", "Log-only minimum loss allowance (ms per 30 seconds)", 10, range(30001),
+         "Lower bound on the allowance for variation in burst timing. Applies only to the comparison."),
+        ("promote_shadow_max_ms", "Log-only maximum loss allowance (ms per 30 seconds)", 50, range(30001),
+         "Cap both the allowance for burst timing and the estimated loss at qualifying refills in the comparison."),
+        ("promote_shadow_factor", "Log-only burst tolerance multiplier", 4, range(21),
+         "Multiply the estimated slope error by this number, from 0 to 20. Zero uses the minimum allowance."),
         ("startup_window_s", "Initial startup protection window (seconds)", 10, range(31),
          "Allow a slow first burst to recover during the first 0 to 30 seconds of a tune. "
          "Only a slowdown deferred in this window can get extra time. Zero disables startup protection."),
@@ -407,6 +416,10 @@ class Plugin:
             raise ValueError("Maximum deficit cannot exceed the refill tolerance.")
         if thresholds["promote_stable_min_s"] > thresholds["promote_stable_max_s"]:
             raise ValueError("Minimum time between stable refills cannot exceed the maximum time.")
+        if thresholds["promote_shadow_min_ms"] > thresholds["promote_shadow_max_ms"]:
+            raise ValueError("Log-only minimum loss allowance cannot exceed the maximum allowance.")
+        if 0 < thresholds["promote_shadow_s"] < 5:
+            raise ValueError("Log-only reserve history requires at least 5 seconds or zero to disable it.")
         if video and not (thresholds["black_s"] or thresholds["frozen_s"]):
             raise ValueError("Choose a positive black or frozen duration, or turn video detection off.")
         key = Path(self.dst_dir) / "dispatcharr.key"

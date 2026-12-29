@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.20.0] — 2026-12-29
+
+- Log how a stricter reserve trend would affect both backup promotion paths. Playback, eligibility and priority writes follow the existing rules.
+- Track completed input peaks, including weak refills. After a hypothetical hold, report when the backup would first qualify without asking Dispatcharr to save again.
+- Add plugin settings for the comparison window, minimum and maximum loss allowances and burst tolerance. Set the window to zero to disable the comparison.
+
 ## [6.19.0] — 2026-12-29
 
 - Allow a larger delivery deficit after two stable refills while retaining the normal promotion path and all quality checks.

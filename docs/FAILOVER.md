@@ -51,6 +51,10 @@ Two switches control the analysis cost when automatic failover is enabled. Both 
 | Stable reserve loss per 30 seconds (milliseconds) | 10 | `RESV_PROMOTE_STABLE_TREND_MS` | 0 to 30000. Use this stricter limit on estimated reserve loss for the exception. The normal trend limit also applies. |
 | Minimum time between stable refills (seconds) | 30 | `RESV_PROMOTE_STABLE_MIN_S` | 1 to 600. Start counting only after the promotion observation period has passed. |
 | Maximum time between stable refills (seconds) | 60 | `RESV_PROMOTE_STABLE_MAX_S` | 1 to 600. Discard older evidence. The next eligible refill can start a new pair. |
+| Log-only reserve history (seconds) | 600 | `RESV_PROMOTE_SHADOW_S` | Keep the last 5 to 1800 seconds of input peaks. Zero disables the comparison. |
+| Log-only minimum loss allowance (ms per 30 seconds) | 10 | `RESV_PROMOTE_SHADOW_MIN_MS` | Lower bound for timing variation, from zero to the maximum allowance. |
+| Log-only maximum loss allowance (ms per 30 seconds) | 50 | `RESV_PROMOTE_SHADOW_MAX_MS` | Cap both the allowance for timing variation and the loss at qualifying refills, from 0 to 30000 ms. |
+| Log-only burst tolerance multiplier | 4 | `RESV_PROMOTE_SHADOW_FACTOR` | Multiply the slope error by 0 to 20. Zero uses the minimum allowance. |
 | Initial startup protection window (seconds) | 10 | `RESV_STARTUP_WINDOW_S` | First 0 to 30 seconds of a fresh tune. Protection ends early at five seconds of usable reserve. |
 | Startup recovery allowance (seconds) | 3 | `RESV_STARTUP_RECOVERY_S` | Allow 0 to 4 seconds for the first confirmed slowdown to recover within the window. Zero in either initial field disables protection. |
 | Adaptive startup limit from tune (seconds) | 20 | `RESV_STARTUP_ADAPTIVE_S` | Absolute end of an extension, measured from the first connection attempt. Choose 0 to 30 seconds. Zero disables extensions. |
@@ -203,6 +207,22 @@ When `RESV_REPLAY_SKIP=1`, a manual or automatic change of stream ID starts a ne
 | A only | Feed fails | Retry A |
 
 After a successful automatic switch, the worker places the verified replacement first. Other unfailed sources retain their relative order. Failed sources move to the back in the order tried. The worker checks for edits and a current viewer before writing. Dispatcharr's own retry and shutdown behavior still applies when the reservoir runs out.
+
+### Log-only reserve trend
+
+A feed losing 40 ms every 30 seconds can still be within 500 ms of its best delivery after five minutes. The worker compares the existing decision with a stricter rule on both promotion paths. The result appears in `delaybuf.log` as `promotion shadow`. The comparison cannot change playback, switch feeds, delay a priority write or request another one.
+
+The worker ignores the first second of startup and takes the highest usable reserve in each one-second group of input reads, including weak refills. It excludes the unfinished group and keeps up to ten minutes by default. It uses whatever history is available when the backup qualifies. There is no extra observation deadline. A reset discards old peaks.
+
+- `would=hold reason=history` means fewer than three completed peaks were available.
+- `would=hold reason=refill-trend` means the existing estimate at qualifying refills exceeded the comparison maximum.
+- `would=hold reason=input-trend` means the estimate across all completed peaks exceeded the allowance for burst variation.
+- `would=wait` identifies a delivery check still blocking the comparison after a hypothetical hold. For example, a recovered reserve can still be too far behind a recent delivery peak.
+- `would=promote` means the extra checks passed. Only `promoted stream` confirms an actual priority change.
+
+`loss_ms_30s` gives the estimated loss in milliseconds per 30 seconds. Negative values mean the reserve grew. The allowance (`limit_ms`) is the slope's estimated standard error (`error_ms`) times the multiplier, bounded by the configured minimum and maximum. This is an empirical allowance for noisy bursts. The existing limits, including the stricter rule for two stable refills, still apply independently.
+
+If the current decision completes while the comparison would hold, the worker continues observing that response. A later `would=promote` reports the elapsed time from the first eligible reading in `extra_wait`. Repeated decisions on the same path are logged at most once every 30 seconds. Another response starts with fresh evidence. If the feed closes first, the log cannot tell how long recovery would have taken.
 
 ## Limits and validation
 

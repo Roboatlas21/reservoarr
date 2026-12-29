@@ -418,6 +418,85 @@ def test_stable_exception_saves_only_after_rechecking_session(resv, case, monkey
         assert up.candidate is None
 
 
+@pytest.mark.parametrize("defer", [False, True])
+def test_shadow_hold_follows_recovery_without_new_priority_requests(case, resv, monkeypatch, defer):
+    rotation, upstream, api, state = case
+    assert rotation.advance(upstream)
+    up = resv.Stream(upstream.url, upstream.ua, rotation=rotation).upstream
+    up.response = Mock()
+    up.ingest = Mock()
+    up.promotion_allowed = Mock(return_value=True)
+    up.parser.video.last = 0
+    up.candidate = resv.BackupHealth(0, up.parser, rotation.current)
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+    now = 0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def supply(t, reserve):
+        nonlocal now
+        now = t
+        up.parser.cum_pcr = t
+        up.parser.video.last = t * 90000
+        up.released_s = t - reserve
+        up.pass_on(bytes(188))
+
+    if defer:
+        state["state"] = "buffering"
+    for t in range(6, 31, 6):
+        supply(t, 20 - t * .005)
+    assert any("would=hold" in m for m in logs)
+    if defer:
+        assert up.candidate is not None and up.trend_followup is None
+        api.save.assert_not_called()
+        state["state"] = "active"
+        supply(36, 19.82)
+    api.save.assert_called_once_with([2, 3, 1])
+    assert up.candidate is None and up.trend_followup is not None
+    api.reset_mock()
+    up.promotion_allowed.return_value = False
+    for t in range(now + 6, 85, 6):
+        supply(t, 22)
+    assert up.trend_followup is not None
+    up.promotion_allowed.return_value = True
+    supply(90, 22)
+    assert up.trend_followup is None
+    assert any("would=promote" in m and "extra_wait=60.00s" in m for m in logs)
+    assert not api.mock_calls
+    assert not up.stop.is_set() and not up.force.is_set()
+
+
+def test_shadow_followup_explains_recovered_reserve_while_delivery_is_behind(case, resv, monkeypatch):
+    rotation, upstream, api, _ = case
+    assert rotation.advance(upstream)
+    up = resv.Stream(upstream.url, upstream.ua, rotation=rotation).upstream
+    up.response = Mock()
+    up.promotion_allowed = Mock(return_value=True)
+    up.parser.video.last = 0
+    up.candidate = resv.BackupHealth(0, up.parser, rotation.current)
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+    for now in range(6, 61, 6):
+        media = now if now <= 30 else now - 1.8
+        up.parser.cum_pcr = media
+        up.parser.video.last = round(media * 90000)
+        up.released_s = media - (20 - now * .005 if now <= 30 else 21)
+        up.check_promotion(now)
+    api.save.assert_called_once_with([2, 3, 1])
+    assert up.candidate is None and up.trend_followup is not None
+    wait, = [msg for msg in logs if "shadow would=wait" in msg]
+    assert "reason=delivery-deficit" in wait and "loss_ms_30s=" in wait
+    assert "reserve_drop_ms_30s=0.0" in wait and "stream=2" in wait
+    assert not any("promotion held" in msg and "reason=delivery-deficit" in msg for msg in logs)
+    # At 66s the last on-time peak at 30s has left the 30s observation window.
+    up.parser.cum_pcr = 64.2
+    up.parser.video.last = round(64.2 * 90000)
+    up.released_s = 64.2 - 21
+    up.check_promotion(66)
+    assert up.trend_followup is None and "would=promote" in logs[-1]
+    api.save.assert_called_once_with([2, 3, 1])
+
+
 def test_promotion_backoff_resets_on_new_source(case, resv, monkeypatch):
     rotation, upstream, api, state = case
     assert rotation.advance(upstream)

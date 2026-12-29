@@ -413,3 +413,102 @@ def test_content_must_pass_on_both_stable_refills(resv, check, parser, veto):
         parser.video.last = t * 90000
         assert not check.healthy(t, parser, 20, content_ok=lambda t=t: t != veto)
     assert 300 not in check.stable_times
+
+
+def test_shadow_coalesces_completed_input_including_weak_bursts(check, parser):
+    send(check, parser, .5, 10, reserve=35)  # Startup fill.
+    send(check, parser, 2, 11, reserve=14)
+    send(check, parser, 2.7, 12, reserve=17)
+    send(check, parser, 2.9, 12.1, reserve=16)
+    send(check, parser, 6, 12.2, reserve=13)  # Too far behind to count as a refill.
+    send(check, parser, 9, 19, reserve=12)
+    assert list(check.trend.peaks) == [(2.7, 17), (6, 13)]
+    assert (6, 13) not in check.reserves
+    assert check.trend.estimate() is None
+    send(check, parser, 12, 22, reserve=22)
+    assert check.trend.peaks[-1] == (9, 12)
+    assert check.trend.estimate() is not None
+    parser.cc_errors += 1
+    assert not send(check, parser, 13, 23)
+    assert not check.trend.peaks and check.trend.pending is None
+
+
+def test_shadow_expiry_and_missing_reserve(resv):
+    resv.PROMOTE_SHADOW_S = 10
+    trend = resv.ReserveTrend()
+    for t in range(1, 100):
+        trend.sample(t, 10 + t * .01)
+    assert len(trend.peaks) == 9
+    assert trend.estimate() == pytest.approx((-300, 0), abs=1e-7)
+    trend.sample(109, None)
+    assert not trend.peaks and trend.estimate() is None
+    trend.sample(110, 12)
+    assert not trend.peaks
+
+
+@pytest.mark.parametrize(("loss", "expected"), [(-20, True), (0, True), (10, True), (11, False), (45, False), (55, False)])
+def test_shadow_never_changes_ordinary_eligibility(resv, check, parser, monkeypatch, loss, expected):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+    resv.PROMOTE_S = 300
+    for t in range(6, 301, 6):
+        assert send(check, parser, t, reserve=20 - t * loss / 30000) == (t == 300)
+    assert check.shadow_ready(300) == expected
+    assert "promotion shadow stream=123 route=caught-up" in logs[-1]
+    assert ("would=promote" if expected else "would=hold") in logs[-1]
+    assert "limit_ms=10.00" in logs[-1] and "peaks=49" in logs[-1] and "span=288.00s" in logs[-1]
+    if loss == 55:
+        assert "reason=refill-trend" in logs[-1]
+    elif not expected:
+        assert "reason=input-trend" in logs[-1]
+    assert check.shadow_ready(300.1) == expected
+    assert sum("promotion shadow " in m for m in logs) == 1
+
+
+@pytest.mark.parametrize(("factor", "cap", "expected"), [(0, 50, False), (4, 50, True), (4, 20, False)])
+def test_shadow_burst_variation_and_cap(resv, check, parser, factor, cap, expected):
+    resv.PROMOTE_SHADOW_FACTOR = factor
+    resv.PROMOTE_SHADOW_MAX_MS = cap
+    for t in range(6, 31, 6):
+        ok = send(check, parser, t)
+    assert ok
+    # Zero covariance with the alternating residuals. The underlying loss is 25 ms per 30 s.
+    check.trend.peaks.clear()
+    for i, jitter in enumerate([.1, -.1, -.1, .1]):
+        check.trend.peaks.append((6 * i, 20 - .005 * i + jitter))
+    loss, error = check.trend.estimate()
+    assert loss == pytest.approx(25)
+    assert error == pytest.approx(30_000 * (.04 / (2 * 180)) ** .5)
+    assert check.shadow_ready(30) == expected
+
+
+def test_shadow_also_checks_stable_refills(resv, check, parser, monkeypatch):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+    warm_stable(resv, check, parser, loss=8)
+    for t in range(300, 331, 6):
+        ok = send(check, parser, t, reserve=20 - t * 8 / 30000)
+    assert ok
+    resv.PROMOTE_SHADOW_MIN_MS = 5
+    assert not check.shadow_ready(330)
+    assert "route=stable-refills would=hold" in logs[-1]
+    assert "loss_ms_30s=8.00" in logs[-1] and "limit_ms=5.00" in logs[-1]
+
+
+def test_shadow_off_or_insufficient_history(resv, parser, monkeypatch):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+    resv.PROMOTE_S = 6
+    resv.PROMOTE_REFILLS = 2
+    for window in (0, 600):
+        resv.PROMOTE_SHADOW_S = window
+        parser.video.last = parser.cum_pcr = 0
+        check = resv.BackupHealth(0, parser)
+        assert not send(check, parser, 3)
+        assert send(check, parser, 6)
+        assert check.shadow_ready(6) == (window == 0)
+        if not window:
+            assert check.trend is None
+            assert not any("promotion shadow" in m for m in logs)
+        else:
+            assert "would=hold reason=history" in logs[-1]

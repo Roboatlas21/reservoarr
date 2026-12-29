@@ -24,6 +24,9 @@ an estimated reserve loss up to 300 ms per 30 seconds, measured across refill pe
 With a longer observation such as 300 seconds, two stable refills 30 to 60 seconds apart can
 allow up to 1,500 ms of deficit. Both require at least 15 seconds of reserve, a nearly flat or
 growing reserve trend and delivery within 250 ms of the last minute's peak.
+The worker also logs how a stricter [reserve trend check](docs/FAILOVER.md#log-only-reserve-trend)
+would affect each eligible backup. Set **Log-only reserve history (seconds)** to zero to disable
+this comparison. It has no effect on playback or the priority saved for the next tune.
 During a late refill, ten seconds of usable reserve and continued clock progress can preserve
 observation. A stalled clock still restarts it. The plugin exposes these settings. Save and run
 **Generate Stream Profile** after changing them.

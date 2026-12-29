@@ -390,6 +390,8 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
         "RESV_PROMOTE_STABLE_FLOOR_S=10", "RESV_PROMOTE_STABLE_WINDOW_S=60",
         "RESV_PROMOTE_STABLE_RECENT_MS=250", "RESV_PROMOTE_STABLE_TREND_MS=10",
         "RESV_PROMOTE_STABLE_MIN_S=30", "RESV_PROMOTE_STABLE_MAX_S=60",
+        "RESV_PROMOTE_SHADOW_S=600", "RESV_PROMOTE_SHADOW_MIN_MS=10", "RESV_PROMOTE_SHADOW_MAX_MS=50",
+        "RESV_PROMOTE_SHADOW_FACTOR=4",
         "RESV_STARTUP_WINDOW_S=10", "RESV_STARTUP_RECOVERY_S=3", "RESV_STARTUP_ADAPTIVE_S=20",
         "RESV_STARTUP_IDLE_MS=1500", "RESV_STARTUP_RATE_PCT=50", *expected,
     ]
@@ -432,9 +434,10 @@ def test_promotion_limits_allow_zero(box):
     key.write_text("test-value")
     key.chmod(0o600)
     run(plugin, "generate_profile", automatic_failover=True, promote_deficit_ms=0, promote_trend_ms=0,
-        promote_reserve_s=0, startup_adaptive_s=0, promote_stable_deficit_ms=0)
+        promote_reserve_s=0, startup_adaptive_s=0, promote_stable_deficit_ms=0, promote_shadow_s=0)
     args = shlex.split(box.profiles[0].parameters)
     assert "RESV_PROMOTE_STABLE_DEFICIT_MS=0" in args
+    assert "RESV_PROMOTE_SHADOW_S=0" in args
     assert "RESV_PROMOTE_RESERVE_S=0" in args and "RESV_STARTUP_ADAPTIVE_S=0" in args
     assert "RESV_PROMOTE_DEFICIT_MS=0" in args and "RESV_PROMOTE_TREND_MS=0" in args
 
@@ -450,6 +453,7 @@ def test_content_profile_settings(box):
                     promote_stable_deficit_ms=775, promote_stable_reserve_s=18, promote_stable_floor_s="9",
                     promote_stable_window_s=75, promote_stable_recent_ms=200, promote_stable_trend_ms=12,
                     promote_stable_min_s=34, promote_stable_max_s=52,
+                    promote_shadow_s="900", promote_shadow_min_ms=8, promote_shadow_max_ms=60, promote_shadow_factor=3,
                     startup_window_s="15", startup_recovery_s=2, startup_adaptive_s=25,
                     startup_idle_ms="1100", startup_rate_pct=65)
     assert settings.keys() <= {f["id"] for f in plugin.fields if f["type"] == "number"}
@@ -467,6 +471,9 @@ def test_content_profile_settings(box):
                          ("promote_stable_window_s", 0), ("promote_stable_recent_ms", .5),
                          ("promote_stable_min_s", False), ("promote_stable_max_s", 601),
                          ("promote_stable_reserve_s", 0), ("promote_stable_floor_s", 121),
+                         ("promote_shadow_s", 1801), ("promote_shadow_s", -1),
+                         ("promote_shadow_min_ms", -1), ("promote_shadow_max_ms", 30001),
+                         ("promote_shadow_factor", True), ("promote_shadow_factor", 21),
                          ("startup_adaptive_s", 31), ("startup_adaptive_s", -1),
                          ("startup_idle_ms", 99), ("startup_idle_ms", 3001),
                          ("startup_rate_pct", 0), ("startup_rate_pct", 101),
@@ -474,6 +481,11 @@ def test_content_profile_settings(box):
         with pytest.raises(RuntimeError, match="whole number"):
             run(plugin, "generate_profile", automatic_failover=True, **{field: value})
         assert box.profiles[0].parameters == old
+    with pytest.raises(RuntimeError, match="minimum loss"):
+        run(plugin, "generate_profile", automatic_failover=True, promote_shadow_min_ms=61, promote_shadow_max_ms=60)
+    with pytest.raises(RuntimeError, match="at least 5"):
+        run(plugin, "generate_profile", automatic_failover=True, promote_shadow_s=4)
+    assert box.profiles[0].parameters == old
     with pytest.raises(RuntimeError, match="Minimum time"):
         run(plugin, "generate_profile", automatic_failover=True, promote_stable_min_s=61, promote_stable_max_s=60)
     assert box.profiles[0].parameters == old

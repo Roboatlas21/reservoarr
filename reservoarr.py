@@ -214,6 +214,10 @@ PROMOTE_STABLE_RECENT_MS = min(3000, env_num("RESV_PROMOTE_STABLE_RECENT_MS", 25
 PROMOTE_STABLE_TREND_MS = min(30000, env_num("RESV_PROMOTE_STABLE_TREND_MS", 10, int))
 PROMOTE_STABLE_MIN_S = min(600, env_num("RESV_PROMOTE_STABLE_MIN_S", 30, int, low=1))
 PROMOTE_STABLE_MAX_S = min(600, env_num("RESV_PROMOTE_STABLE_MAX_S", 60, int, low=1))
+PROMOTE_SHADOW_S = min(1800, env_num("RESV_PROMOTE_SHADOW_S", 600, int))
+PROMOTE_SHADOW_MAX_MS = min(30000, env_num("RESV_PROMOTE_SHADOW_MAX_MS", 50, int))
+PROMOTE_SHADOW_MIN_MS = min(PROMOTE_SHADOW_MAX_MS, env_num("RESV_PROMOTE_SHADOW_MIN_MS", 10, int))
+PROMOTE_SHADOW_FACTOR = min(20, env_num("RESV_PROMOTE_SHADOW_FACTOR", 4, int))
 STARTUP_WINDOW_S = min(30, env_num("RESV_STARTUP_WINDOW_S", 10, int))
 STARTUP_RECOVERY_S = min(4, env_num("RESV_STARTUP_RECOVERY_S", 3, int))
 STARTUP_ADAPTIVE_S = min(30, env_num("RESV_STARTUP_ADAPTIVE_S", 20, int))
@@ -3152,11 +3156,53 @@ def loss_threshold(reserve, measured=None):
     return FAILOVER_MIN_S
 
 
+class ReserveTrend:
+    """Log-only comparison using completed input peaks, even below the refill threshold."""
+
+    def __init__(self):
+        self.peaks = deque()
+        self.group = -math.inf
+        self.pending = self.fit = None
+
+    def sample(self, now, reserve):
+        while self.peaks and now - self.peaks[0][0] >= PROMOTE_SHADOW_S:
+            self.peaks.popleft()
+            self.fit = None
+        if reserve is None:
+            return
+        if now - self.group >= 1:
+            if self.pending and now - self.pending[0] < PROMOTE_SHADOW_S:
+                self.peaks.append(self.pending)
+                self.fit = None
+            self.group = now
+            self.pending = now, reserve
+        elif reserve > self.pending[1]:
+            self.pending = now, reserve
+
+    def estimate(self):
+        # The partial burst can still grow. Refit only when the completed set changes.
+        n = len(self.peaks)
+        if n < 3:
+            return None
+        if self.fit is None:
+            x = sum(t for t, _ in self.peaks) / n
+            y = sum(r for _, r in self.peaks) / n
+            xx = sum((t - x) ** 2 for t, _ in self.peaks)
+            slope = sum((t - x) * (r - y) for t, r in self.peaks) / xx
+            residual = sum((r - y - slope * (t - x)) ** 2 for t, r in self.peaks)
+            error = 30000 * math.sqrt(residual / ((n - 2) * xx))
+            self.fit = -30000 * slope, error
+        return self.fit
+
+
 class BackupHealth:
     """Observe one replacement response. Only the fetcher updates this."""
 
     def __init__(self, now, parser, stream_id=None):
         self.stream_id = stream_id
+        self.shadow_only = False
+        self.shadow_since = self.shadow_result = None
+        self.last_shadow = -math.inf
         self.last_report = self.last_reset = -math.inf
         self.reset(now, parser)
 
@@ -3165,6 +3211,7 @@ class BackupHealth:
         return (parser.sync_losses, parser.cc_errors, parser.pcr_back, parser.pcr_rejects, parser.pcr_disc)
 
     def reset(self, now, parser):
+        self.trend = ReserveTrend() if PROMOTE_SHADOW_S else None
         self.ready_reported = set()
         self.start = self.recovered = self.group = self.progress = now
         self.gap_held = False
@@ -3193,7 +3240,51 @@ class BackupHealth:
         slope = sum((t - mean) * (s - base) for t, s in self.reserves) / variance
         return max(0.0, -30000 * slope)
 
+    def shadow_ready(self, now):
+        """Called only at real eligibility. Never authorize or delay a priority write."""
+        if self.trend is None:
+            return True
+        fit = self.trend.estimate()
+        drop = self.reserve_drop_ms()
+        detail = "loss_ms_30s=unknown"
+        reason = "history"
+        if fit is not None:
+            loss, error = fit
+            limit = min(PROMOTE_SHADOW_MAX_MS, max(PROMOTE_SHADOW_MIN_MS, PROMOTE_SHADOW_FACTOR * error))
+            detail = f"loss_ms_30s={loss:.2f} error_ms={error:.2f} limit_ms={limit:.2f}"
+            if drop > PROMOTE_SHADOW_MAX_MS + 1e-6:
+                reason = "refill-trend"
+            else:
+                reason = "input-trend" if loss > limit + 1e-6 else "within-limit"
+        ready = reason == "within-limit"
+        route = "caught-up" if self.deficit <= PROMOTE_DEFICIT_MS / 1000 + 1e-6 else "stable-refills"
+        if self.shadow_since is None:
+            self.shadow_since = now
+        if self.shadow_result != (route, ready) or now - self.last_shadow >= 30:
+            peaks = self.trend.peaks
+            span = peaks[-1][0] - peaks[0][0] if peaks else 0
+            log(f"failover: promotion shadow stream={self.stream_id} route={route} "
+                f"would={'promote' if ready else 'hold'} reason={reason} "
+                f"age={now - self.start:.2f}s extra_wait={now - self.shadow_since:.2f}s "
+                f"peaks={len(peaks)} span={span:.2f}s reserve={self.reserve:.2f}s "
+                f"deficit_ms={self.deficit * 1000:.1f} refill_loss_ms_30s={drop:.2f} {detail}", stderr=False)
+            self.shadow_result = route, ready
+            self.last_shadow = now
+        return ready
+
     def report(self, now, action, reason):
+        if self.shadow_only:
+            # After a hypothetical hold the reserve may recover while another
+            # delivery check still fails. Explain that gap without suggesting
+            # the live promotion was blocked or requesting another write.
+            if action not in ("held", "reset") or now - self.last_shadow < 30:
+                return
+            fit = self.trend.estimate()
+            loss = "unknown" if fit is None else f"{fit[0]:.2f}"
+            action = (f"shadow would=wait gate={action} extra_wait={now - self.shadow_since:.2f}s "
+                      f"loss_ms_30s={loss}")
+            self.shadow_result = None
+            self.last_shadow = now
         drop = self.reserve_drop_ms()
         trend = "unknown" if drop is None else f"{drop:.1f}"
         reserve = "unknown" if self.reserve is None else f"{self.reserve:.2f}s"
@@ -3304,6 +3395,8 @@ class BackupHealth:
             self.reserves.popleft()
         self.reserve = reserve
         self.deficit = max(0.0, self.peaks[0][1] - lead)
+        if self.trend is not None and elapsed >= 1:
+            self.trend.sample(now, reserve)
         if PROMOTE_STABLE_DEFICIT_MS > PROMOTE_DEFICIT_MS:
             self.track_recent(now, lead, reserve)
         counters = self.errors(parser)
@@ -3783,6 +3876,7 @@ class SwitchingUpstream(Upstream):
     probe = None
     analysis_cut = None
     candidate = None
+    trend_followup = None
     monitor = None
     content_cut = None
     promotion_hold = None
@@ -3848,7 +3942,7 @@ class SwitchingUpstream(Upstream):
         picture = monitor.state.picture if monitor is not None else None
         header = monitor.state.source_height if monitor is not None else None
         height = picture[0] if picture else (header or "unknown")
-        if self.promotion_hold != (height, reason):
+        if self.trend_followup is None and self.promotion_hold != (height, reason):
             log(f"failover: holding promotion of {self.rotation.current}, reason={reason} "
                 f"height={height} minimum={PROMOTE_HEIGHT}", stderr=False)
             self.promotion_hold = (height, reason)
@@ -3881,7 +3975,7 @@ class SwitchingUpstream(Upstream):
         # replacement never receives another startup allowance.
         self.startup = StartupProtection() if self.initial_open and STARTUP_WINDOW_S and STARTUP_RECOVERY_S else None
         self.initial_open = False
-        self.candidate = None
+        self.candidate = self.trend_followup = None
         self.guard.admit(self.rotation, self.url)
         if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
             raise AssignmentChanged("input command disconnected")
@@ -3962,16 +4056,30 @@ class SwitchingUpstream(Upstream):
                     f"stable_reserve={PROMOTE_STABLE_RESERVE_S}s stable_floor={PROMOTE_STABLE_FLOOR_S}s "
                     f"stable_window={PROMOTE_STABLE_WINDOW_S}s stable_recent_ms={PROMOTE_STABLE_RECENT_MS} "
                     f"stable_trend_ms={PROMOTE_STABLE_TREND_MS} "
-                    f"stable_spacing={PROMOTE_STABLE_MIN_S}-{PROMOTE_STABLE_MAX_S}s", stderr=False)
+                    f"stable_spacing={PROMOTE_STABLE_MIN_S}-{PROMOTE_STABLE_MAX_S}s "
+                    f"shadow_window={PROMOTE_SHADOW_S}s shadow_range_ms={PROMOTE_SHADOW_MIN_MS}-{PROMOTE_SHADOW_MAX_MS} "
+                    f"shadow_factor={PROMOTE_SHADOW_FACTOR}", stderr=False)
         else:
             super().pass_on(data)
-            if (self.candidate is not None and self.response is not None
-                    and not self.force.is_set() and not self.stop.is_set()
-                    and self.candidate.healthy(time.monotonic(), self.parser, self.promotion_reserve(),
-                                               content_ok=self.promotion_allowed)
-                    and self.promotion_allowed() and not self.force.is_set()
-                    and self.rotation.confirmed()):
-                self.candidate = None
+            if self.candidate is not None or self.trend_followup is not None:
+                self.check_promotion(time.monotonic())
+
+    def check_promotion(self, now):
+        check = self.candidate or self.trend_followup
+        if (self.response is None or self.force.is_set() or self.stop.is_set()
+                or not check.healthy(now, self.parser, self.promotion_reserve(), content_ok=self.promotion_allowed)
+                or not self.promotion_allowed() or self.force.is_set()):
+            return
+        ready = check.shadow_ready(now)
+        if self.trend_followup is not None:
+            # Only measure the extra wait. Never retry an already resolved write.
+            if ready:
+                self.trend_followup = None
+        elif self.rotation.confirmed():
+            self.candidate = None
+            if not ready:
+                check.shadow_only = True
+                self.trend_followup = check
 
     def ingest(self, data):
         super().ingest(data)
