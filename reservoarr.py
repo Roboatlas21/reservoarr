@@ -206,6 +206,14 @@ PROMOTE_RECOVERY_MS = env_num("RESV_PROMOTE_RECOVERY_MS", 2000, int)
 PROMOTE_DEFICIT_MS = min(PROMOTE_RECOVERY_MS, env_num("RESV_PROMOTE_DEFICIT_MS", 500, int))
 PROMOTE_TREND_MS = env_num("RESV_PROMOTE_TREND_MS", 300, int)
 PROMOTE_DECLINES = env_num("RESV_PROMOTE_DECLINES", 4, int, low=1)
+PROMOTE_STABLE_DEFICIT_MS = min(PROMOTE_RECOVERY_MS, 3000, env_num("RESV_PROMOTE_STABLE_DEFICIT_MS", 1500, int))
+PROMOTE_STABLE_RESERVE_S = min(120, env_num("RESV_PROMOTE_STABLE_RESERVE_S", 15, int, low=1))
+PROMOTE_STABLE_FLOOR_S = min(120, env_num("RESV_PROMOTE_STABLE_FLOOR_S", 10, int, low=1))
+PROMOTE_STABLE_WINDOW_S = min(600, env_num("RESV_PROMOTE_STABLE_WINDOW_S", 60, int, low=1))
+PROMOTE_STABLE_RECENT_MS = min(3000, env_num("RESV_PROMOTE_STABLE_RECENT_MS", 250, int))
+PROMOTE_STABLE_TREND_MS = min(30000, env_num("RESV_PROMOTE_STABLE_TREND_MS", 10, int))
+PROMOTE_STABLE_MIN_S = min(600, env_num("RESV_PROMOTE_STABLE_MIN_S", 30, int, low=1))
+PROMOTE_STABLE_MAX_S = min(600, env_num("RESV_PROMOTE_STABLE_MAX_S", 60, int, low=1))
 STARTUP_WINDOW_S = min(30, env_num("RESV_STARTUP_WINDOW_S", 10, int))
 STARTUP_RECOVERY_S = min(4, env_num("RESV_STARTUP_RECOVERY_S", 3, int))
 STARTUP_ADAPTIVE_S = min(30, env_num("RESV_STARTUP_ADAPTIVE_S", 20, int))
@@ -3157,10 +3165,14 @@ class BackupHealth:
         return (parser.sync_losses, parser.cc_errors, parser.pcr_back, parser.pcr_rejects, parser.pcr_disc)
 
     def reset(self, now, parser):
-        self.ready_reported = False
+        self.ready_reported = set()
         self.start = self.recovered = self.group = self.progress = now
         self.gap_held = False
         self.reserve = None
+        self.recent_peaks = deque()
+        self.recent_deficit = 0.0
+        self.last_low = -math.inf
+        self.stable_times = deque()
         self.pts = self.last_pts = parser.video.last
         self.pcr = self.last_pcr = parser.cum_pcr
         self.counters = self.errors(parser)
@@ -3185,12 +3197,15 @@ class BackupHealth:
         drop = self.reserve_drop_ms()
         trend = "unknown" if drop is None else f"{drop:.1f}"
         reserve = "unknown" if self.reserve is None else f"{self.reserve:.2f}s"
+        first_age = f"{now - self.stable_times[0]:.2f}s" if self.stable_times else "none"
         log(f"failover: promotion {action} stream={self.stream_id} reason={reason} "
             f"age={now - self.start:.2f}s refills={self.refills}/{PROMOTE_REFILLS} "
             f"gap={now - self.recovered:.2f}s last_refill_gap={self.refill_gap:.2f}s deficit={self.deficit:.3f}s "
             f"reserve={reserve} reserve_floor={PROMOTE_RESERVE_S}s media_gap={now - self.progress:.2f}s "
             f"declines={self.declines}/{PROMOTE_DECLINES} reserve_peaks={len(self.reserves)} "
-            f"reserve_drop_ms_30s={trend} trend_limit_ms={PROMOTE_TREND_MS}", stderr=False)
+            f"reserve_drop_ms_30s={trend} trend_limit_ms={PROMOTE_TREND_MS} "
+            f"recent_deficit_ms={self.recent_deficit * 1000:.1f} stable_first_age={first_age} "
+            f"stable_limit_ms={PROMOTE_STABLE_DEFICIT_MS} stable_trend_ms={PROMOTE_STABLE_TREND_MS}", stderr=False)
 
     def restart(self, now, parser, reason):
         if now - self.last_reset >= 2:
@@ -3231,7 +3246,50 @@ class BackupHealth:
         if self.refills:
             self.declines = self.prev_declines + 1 if self.peak < self.prev_peak - 1e-6 else 0
 
-    def healthy(self, now, parser, reserve):
+    def track_recent(self, now, lead, reserve):
+        # Include every input read, even when it cannot count as a refill.
+        # A monotone queue retains the best lead in the last window.
+        peaks = self.recent_peaks
+        while peaks and now - peaks[0][0] > PROMOTE_STABLE_WINDOW_S:
+            peaks.popleft()
+        while peaks and peaks[-1][1] <= lead:
+            peaks.pop()
+        peaks.append((now, lead))
+        self.recent_deficit = peaks[0][1] - lead
+        if reserve is None or reserve < PROMOTE_STABLE_FLOOR_S:
+            self.last_low = now
+        if self.stable_times and now - self.stable_times[0] > PROMOTE_STABLE_MAX_S:
+            while self.stable_times and now - self.stable_times[0] > PROMOTE_STABLE_MAX_S:
+                self.stable_times.popleft()
+            if not self.stable_times:
+                self.report(now, "held", "stable-expired")
+
+    def stable_hold(self, now, drop, content_ok):
+        # Only called for a real refill that passed the shared delivery checks.
+        if now - self.start < PROMOTE_STABLE_WINDOW_S:
+            return "stable-history"
+        if self.reserve < PROMOTE_STABLE_RESERVE_S:
+            return "stable-reserve"
+        if now - self.last_low <= PROMOTE_STABLE_WINDOW_S:
+            return "stable-floor"
+        if self.recent_deficit > PROMOTE_STABLE_RECENT_MS / 1000 + 1e-6:
+            return "stable-recent"
+        if drop > PROMOTE_STABLE_TREND_MS + 1e-6:
+            return "stable-trend"
+        if content_ok is not None and not content_ok():
+            self.stable_times.clear()
+            return "stable-content"
+        # Preserve overlapping pairs. If the oldest sample expires, a later
+        # qualifying refill may still be in range. Never move the first one.
+        if self.stable_times and now - self.stable_times[0] >= PROMOTE_STABLE_MIN_S:
+            return None
+        self.stable_times.append(now)
+        if len(self.stable_times) == 1:
+            self.report(now, "held", "stable-first")
+            self.last_report = now
+        return "stable-wait"
+
+    def healthy(self, now, parser, reserve, *, content_ok=None):
         pcr, pts = parser.cum_pcr, parser.video.last
         elapsed = now - self.start
         advanced = pcr - self.pcr
@@ -3246,6 +3304,8 @@ class BackupHealth:
             self.reserves.popleft()
         self.reserve = reserve
         self.deficit = max(0.0, self.peaks[0][1] - lead)
+        if PROMOTE_STABLE_DEFICIT_MS > PROMOTE_DEFICIT_MS:
+            self.track_recent(now, lead, reserve)
         counters = self.errors(parser)
         if counters != self.counters:
             names = ("sync-loss", "cc-error", "pcr-back", "pcr-reject", "pcr-discontinuity")
@@ -3281,7 +3341,8 @@ class BackupHealth:
                 self.gap_held = False
             self.refill(now, lead, reserve)
 
-        if self.deficit > PROMOTE_DEFICIT_MS / 1000 + 1e-6:
+        normal = self.deficit <= PROMOTE_DEFICIT_MS / 1000 + 1e-6
+        if not normal and self.deficit > min(PROMOTE_STABLE_DEFICIT_MS, PROMOTE_RECOVERY_MS) / 1000 + 1e-6:
             reason = "delivery-deficit"
         elif self.declines >= PROMOTE_DECLINES:
             reason = "falling-peaks"
@@ -3296,11 +3357,13 @@ class BackupHealth:
         elif drop > PROMOTE_TREND_MS + 1e-6:
             reason = "reserve-trend"
         else:
-            # Content may veto an otherwise healthy feed for hours. Report
-            # readiness once per observation window and retain hold samples.
-            if not self.ready_reported:
-                self.report(now, "delivery-ready", "caught-up")
-                self.ready_reported = True
+            reason = None if normal else self.stable_hold(now, drop, content_ok)
+        if reason is None:
+            # A failed priority write can leave the same candidate under observation.
+            route = "caught-up" if normal else "stable-refills"
+            if route not in self.ready_reported:
+                self.report(now, "delivery-ready", route)
+                self.ready_reported.add(route)
             return True
         if now - self.last_report >= 10:
             self.report(now, "held", reason)
@@ -3895,12 +3958,17 @@ class SwitchingUpstream(Upstream):
                     f"refills={PROMOTE_REFILLS} max_gap={PROMOTE_GAP_S:g}s reserve_floor={PROMOTE_RESERVE_S}s "
                     f"recovery={PROMOTE_RECOVERY_MS}ms "
                     f"max_deficit={PROMOTE_DEFICIT_MS}ms trend_limit_ms={PROMOTE_TREND_MS} "
-                    f"max_declines={PROMOTE_DECLINES}", stderr=False)
+                    f"max_declines={PROMOTE_DECLINES} stable_limit_ms={PROMOTE_STABLE_DEFICIT_MS} "
+                    f"stable_reserve={PROMOTE_STABLE_RESERVE_S}s stable_floor={PROMOTE_STABLE_FLOOR_S}s "
+                    f"stable_window={PROMOTE_STABLE_WINDOW_S}s stable_recent_ms={PROMOTE_STABLE_RECENT_MS} "
+                    f"stable_trend_ms={PROMOTE_STABLE_TREND_MS} "
+                    f"stable_spacing={PROMOTE_STABLE_MIN_S}-{PROMOTE_STABLE_MAX_S}s", stderr=False)
         else:
             super().pass_on(data)
             if (self.candidate is not None and self.response is not None
                     and not self.force.is_set() and not self.stop.is_set()
-                    and self.candidate.healthy(time.monotonic(), self.parser, self.promotion_reserve())
+                    and self.candidate.healthy(time.monotonic(), self.parser, self.promotion_reserve(),
+                                               content_ok=self.promotion_allowed)
                     and self.promotion_allowed() and not self.force.is_set()
                     and self.rotation.confirmed()):
                 self.candidate = None

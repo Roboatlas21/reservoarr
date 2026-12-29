@@ -375,6 +375,49 @@ def test_deferred_promotion_still_requires_healthy_media(resv, case, monkeypatch
     api.save.assert_called_once_with([2, 3, 1])
 
 
+@pytest.mark.parametrize("block", [None, "no-viewer", "buffering", "content", "changed-order"])
+def test_stable_exception_saves_only_after_rechecking_session(resv, case, monkeypatch, block):
+    rotation, upstream, api, state = case
+    assert rotation.advance(upstream)
+    up = resv.Stream(upstream.url, upstream.ua, rotation=rotation).upstream
+    up.response = Mock()
+    up.ingest = Mock()
+    up.promotion_allowed = Mock(return_value=True)
+    resv.PROMOTE_S = 300
+    now = 0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+    up.parser.video.last = 0
+    up.candidate = resv.BackupHealth(now, up.parser, rotation.current)
+
+    def supply(t):
+        nonlocal now
+        now = t
+        media = t + (1.2 if t == 120 else 0)
+        up.parser.cum_pcr = media
+        up.parser.video.last = round(media * 90000)
+        up.released_s = media - 20
+        up.pass_on(bytes(188))
+
+    for t in range(6, 330, 6):
+        supply(t)
+    assert up.candidate.stable_times[0] == 300
+    api.save.assert_not_called()
+    if block == "no-viewer":
+        state["client_count"] = 0
+    elif block == "buffering":
+        state["state"] = "buffering"
+    elif block == "content":
+        up.promotion_allowed.return_value = False
+    elif block == "changed-order":
+        api.sources.return_value = ([3, 2, 1], {1: "a", 2: "b", 3: "c"})
+    supply(330)
+    if block:
+        api.save.assert_not_called()
+    else:
+        api.save.assert_called_once_with([2, 3, 1])
+        assert up.candidate is None
+
+
 def test_promotion_backoff_resets_on_new_source(case, resv, monkeypatch):
     rotation, upstream, api, state = case
     assert rotation.advance(upstream)

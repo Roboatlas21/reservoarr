@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.19.0] — 2026-12-29
+
+- Allow a larger delivery deficit after two stable refills while retaining the normal promotion path and all quality checks.
+- Add plugin settings for reserve, recent delivery, trend and refill timing. Log the first refill, holds, expiry and confirmation.
+- Cover the exception, settings and reset behavior with regression tests.
+
 ## [6.18.0] — 2026-12-29
 
 - Preserve backup observation during late refills with enough usable video and advancing clocks. Keep the existing delivery, trend and content checks for saving priorities.

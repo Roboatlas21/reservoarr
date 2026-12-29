@@ -19,8 +19,11 @@ seconds of usable reserve. Set the adaptive limit to zero to keep just the initi
 The worker uses measured handoff times
 to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
 and by default must show at least 30 seconds of sustained delivery with four refills before it becomes
-the first choice for the next tune. By default, promotion allows a delivery deficit up to 500 ms and
+the first choice for the next tune. Normal promotion allows a delivery deficit up to 500 ms and
 an estimated reserve loss up to 300 ms per 30 seconds, measured across refill peaks.
+With a longer observation such as 300 seconds, two stable refills 30 to 60 seconds apart can
+allow up to 1,500 ms of deficit. Both require at least 15 seconds of reserve, a nearly flat or
+growing reserve trend and delivery within 250 ms of the last minute's peak.
 During a late refill, ten seconds of usable reserve and continued clock progress can preserve
 observation. A stalled clock still restarts it. The plugin exposes these settings. Save and run
 **Generate Stream Profile** after changing them.

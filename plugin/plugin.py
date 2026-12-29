@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.18.0"
+    version = "6.19.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -68,12 +68,28 @@ class Plugin:
         ("promote_recovery_ms", "Refill tolerance (milliseconds)", 2000, range(3001),
          "Count a refill when the feed is this close to its best delivery level. Choose 0 to 3000 ms."),
         ("promote_deficit_ms", "Maximum deficit at promotion (milliseconds)", 500, range(3001),
-         "Require this much or less outstanding loss before saving. Cannot exceed the refill tolerance."),
+         "Normal promotion limit. The stable reserve exception below can allow a larger deficit."),
         ("promote_trend_ms", "Maximum reserve drop per 30 seconds (milliseconds)", 300, range(30001),
          "Fit a trend to usable reserve peaks over the promotion observation window. "
          "Choose 0 to 30000 ms. Zero requires a flat or growing reserve."),
         ("promote_declines", "Consecutive falling peaks blocking promotion", 4, range(1, 31),
          "Hold promotion after 1 to 30 successively lower refill peaks."),
+        ("promote_stable_deficit_ms", "Stable reserve deficit limit (milliseconds)", 1500, range(0, 3001),
+         "Allow a larger deficit after two stable refills. Capped at the refill tolerance. Zero or a value at or below the normal limit disables the exception."),
+        ("promote_stable_reserve_s", "Stable refill reserve (seconds)", 15, range(1, 121),
+         "Require at least this much usable video at both qualifying refills."),
+        ("promote_stable_floor_s", "Minimum recent reserve (seconds)", 10, range(1, 121),
+         "Every input sample in the recent window must have at least this much usable video."),
+        ("promote_stable_window_s", "Recent delivery window (seconds)", 60, range(1, 601),
+         "Use this much history for the recent reserve minimum and the recent delivery peak."),
+        ("promote_stable_recent_ms", "Maximum deficit from recent peak (milliseconds)", 250, range(0, 3001),
+         "At both refills, compare delivery with its best level in the recent window. Zero requires reaching that peak."),
+        ("promote_stable_trend_ms", "Stable reserve loss per 30 seconds (milliseconds)", 10, range(0, 30001),
+         "Use this stricter limit on estimated reserve loss for the exception. The normal trend limit also applies."),
+        ("promote_stable_min_s", "Minimum time between stable refills (seconds)", 30, range(1, 601),
+         "Start counting only after the promotion observation period has passed."),
+        ("promote_stable_max_s", "Maximum time between stable refills (seconds)", 60, range(1, 601),
+         "Discard older evidence. The next eligible refill can start a new pair."),
         ("startup_window_s", "Initial startup protection window (seconds)", 10, range(31),
          "Allow a slow first burst to recover during the first 0 to 30 seconds of a tune. "
          "Only a slowdown deferred in this window can get extra time. Zero disables startup protection."),
@@ -389,6 +405,8 @@ class Plugin:
             thresholds[field] = value
         if thresholds["promote_deficit_ms"] > thresholds["promote_recovery_ms"]:
             raise ValueError("Maximum deficit cannot exceed the refill tolerance.")
+        if thresholds["promote_stable_min_s"] > thresholds["promote_stable_max_s"]:
+            raise ValueError("Minimum time between stable refills cannot exceed the maximum time.")
         if video and not (thresholds["black_s"] or thresholds["frozen_s"]):
             raise ValueError("Choose a positive black or frozen duration, or turn video detection off.")
         key = Path(self.dst_dir) / "dispatcharr.key"

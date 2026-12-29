@@ -282,3 +282,134 @@ def test_logs_include_decisions_and_limit_repetition(resv, check, parser, monkey
     assert "reason=observation" in logs[0]
     assert "delivery-ready" in logs[-2]
     assert "reset" in logs[-1] and "reason=cc-error" in logs[-1]
+
+
+def warm_stable(resv, check, parser, *, deficit=1.2, loss=0, reserve=20, peak_at=120):
+    """An early burst sets a peak that stays in the 300s window."""
+    resv.PROMOTE_S = 300
+    for t in range(6, 300, 6):
+        assert not send(check, parser, t, t + (deficit if t == peak_at else 0),
+                        reserve=reserve - t * loss / 30000)
+    assert not check.stable_times
+
+
+def test_two_stable_refills_after_observation(resv, check, parser, monkeypatch):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+    warm_stable(resv, check, parser, deficit=1.5, reserve=15)
+    for t in (300, 300.1, 301, 307, 312, 318, 324, 329.99):
+        assert not send(check, parser, t, reserve=15)
+    assert check.stable_times[0] == 300
+    assert send(check, parser, 330, reserve=15)
+    assert send(check, parser, 331, reserve=15)
+    assert sum("reason=stable-first" in m for m in logs) == 1
+    assert sum("reason=stable-refills" in m for m in logs) == 1
+    assert any("reason=stable-wait" in m for m in logs)
+    assert any("stable_first_age=30.00s" in m and "recent_deficit_ms=0.0" in m for m in logs)
+
+
+@pytest.mark.parametrize(("setting", "value", "deficit", "expected"), [
+    ("PROMOTE_STABLE_DEFICIT_MS", 0, 1.1, False),
+    ("PROMOTE_STABLE_DEFICIT_MS", 500, .501, False),
+    ("PROMOTE_STABLE_DEFICIT_MS", 1250, 1.25, True),
+    ("PROMOTE_STABLE_DEFICIT_MS", 1500, 1.501, False),
+    ("PROMOTE_STABLE_RESERVE_S", 21, 1.2, False),
+    ("PROMOTE_STABLE_FLOOR_S", 21, 1.2, False),
+    ("PROMOTE_STABLE_WINDOW_S", 360, 1.2, False),
+    ("PROMOTE_RECOVERY_MS", 1000, 1.2, False),
+])
+def test_stable_limits(resv, check, parser, setting, value, deficit, expected):
+    setattr(resv, setting, value)
+    warm_stable(resv, check, parser, deficit=deficit)
+    for t in range(300, 330, 6):
+        assert not send(check, parser, t)
+    assert send(check, parser, 330) == expected
+
+
+@pytest.mark.parametrize(("drop", "limit", "allow"), [(10, 10, True), (11, 10, False), (20, 25, True), (1, 0, False)])
+def test_stable_trend_limit(resv, check, parser, drop, limit, allow):
+    resv.PROMOTE_STABLE_TREND_MS = limit
+    warm_stable(resv, check, parser, loss=drop)
+    for t in range(300, 331, 6):
+        ok = send(check, parser, t, reserve=20 - t * drop / 30000)
+        assert ok == (t == 330 and allow)
+    assert check.reserve_drop_ms() == pytest.approx(drop)
+
+
+@pytest.mark.parametrize(("recent", "limit", "allow"), [(.25, 250, True), (.251, 250, False), (.2, 180, False)])
+def test_stable_requires_fresh_peak_at_both_checks(resv, check, parser, recent, limit, allow):
+    resv.PROMOTE_STABLE_RECENT_MS = limit
+    warm_stable(resv, check, parser)
+    for t in range(300, 330, 6):
+        assert not send(check, parser, t, t + (recent if t == 318 else 0))
+    assert send(check, parser, 330) == allow
+    assert check.recent_deficit == pytest.approx(recent)
+
+
+def test_recent_delivery_window_includes_its_boundary(resv, check, parser):
+    warm_stable(resv, check, parser, peak_at=240)
+    assert not send(check, parser, 300)
+    assert not check.stable_times
+    assert not send(check, parser, 300.01)
+    assert list(check.stable_times) == [300.01]
+
+
+@pytest.mark.parametrize(("low", "allow"), [(10, True), (9.999, False), (None, False)])
+def test_incomplete_read_can_veto_stable_reserve(resv, check, parser, low, allow):
+    warm_stable(resv, check, parser)
+    assert not send(check, parser, 300)
+    # A low partial burst is not a qualifying refill or reserve peak.
+    assert not send(check, parser, 304, 301, reserve=low)
+    for t in range(306, 330, 6):
+        assert not send(check, parser, t)
+    assert send(check, parser, 330) == allow
+    assert check.reserve_drop_ms() == 0
+
+
+@pytest.mark.parametrize(("gap", "allow"), [(12, True), (12.01, False)])
+def test_stable_expiry_and_custom_spacing(resv, check, parser, monkeypatch, gap, allow):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+    resv.PROMOTE_STABLE_MIN_S = 10
+    resv.PROMOTE_STABLE_MAX_S = 12
+    warm_stable(resv, check, parser)
+    assert not send(check, parser, 300)
+    assert not send(check, parser, 306, 305.5)
+    assert send(check, parser, 300 + gap) == allow
+    assert any("reason=stable-expired" in m for m in logs) == (not allow)
+
+
+def test_overlapping_candidates_survive_first_expiry(resv, check, parser):
+    resv.PROMOTE_STABLE_MIN_S = 8
+    resv.PROMOTE_STABLE_MAX_S = 10
+    warm_stable(resv, check, parser)
+    for t in (300, 305, 311):
+        assert not send(check, parser, t)
+    assert check.stable_times[0] == 305
+    assert send(check, parser, 313)
+
+
+def test_normal_path_can_win_while_waiting_for_pair(resv, check, parser):
+    warm_stable(resv, check, parser)
+    assert not send(check, parser, 300)
+    assert send(check, parser, 301, 301.7, reserve=12)
+
+
+def test_observation_fault_drops_all_pair_evidence(resv, check, parser):
+    warm_stable(resv, check, parser)
+    assert not send(check, parser, 300)
+    assert check.stable_times and check.recent_peaks
+    parser.cc_errors += 1
+    assert not send(check, parser, 302)
+    assert not check.stable_times and not check.recent_peaks
+    assert check.start == 302
+
+
+@pytest.mark.parametrize("veto", [300, 330])
+def test_content_must_pass_on_both_stable_refills(resv, check, parser, veto):
+    warm_stable(resv, check, parser)
+    for t in range(300, 331, 6):
+        parser.cum_pcr = t
+        parser.video.last = t * 90000
+        assert not check.healthy(t, parser, 20, content_ok=lambda t=t: t != veto)
+    assert 300 not in check.stable_times
