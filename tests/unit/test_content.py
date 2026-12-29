@@ -1,5 +1,4 @@
 """Content-aware failover, independent of the provider and API."""
-import hashlib
 import threading
 import time
 from types import SimpleNamespace
@@ -10,36 +9,13 @@ import pytest
 
 @pytest.fixture
 def up(resv, stream, monkeypatch):
-    resv.BLACK_S, resv.FROZEN_S, resv.PROMOTE_HEIGHT = 10, 20, 540
+    resv.BLACK_S, resv.FROZEN_S, resv.PROMOTE_HEIGHT, resv.SILENCE_S = 10, 20, 540, 20
     u = resv.SwitchingUpstream("local", "ua", stream.reservoir, stream.parser, stream.stop)
     u.rotation = SimpleNamespace(current=1, external=False, failed=[2], detached=threading.Event(), confirmed=Mock())
     u.response = Mock()
     u.promotion_hold = None
     monkeypatch.setattr(resv, "abort_read", Mock())
     return u
-
-
-@pytest.mark.parametrize("kib", [8, 32, 128])
-def test_clip_prefix_rejected_before_playback(resv, up, kib):
-    data = (b"\x47\x1f\xff\x10" + b"\xff" * 184) * 735
-    resv.CLIP_KIB = kib
-    for size in [1, kib]:
-        resv.PLACEHOLDER[size] = hashlib.sha256(data[:size*1024]).hexdigest()
-    up.response.read1.side_effect = [data[:9], data[9:1700], data[1700:8800], data[8800:], b""]
-    with pytest.raises(ValueError, match="known placeholder"):
-        up.drain(up.response)
-    assert up.reservoir.in_total == 0
-    up.rotation.confirmed.assert_not_called()
-
-
-def test_clip_first_kib_is_only_a_hint(resv):
-    check = resv.ClipCheck(32)
-    normal = b"x" * 35000
-    resv.PLACEHOLDER[1] = hashlib.sha256(normal[:1024]).hexdigest()
-    assert not check.feed(normal[:1700])
-    assert check.feed(normal[1700:]) == normal
-    assert check.feed(b"more") == b"more"
-    assert resv.ClipCheck(32).feed(b"z" * 1100) == b"z" * 1100
 
 
 @pytest.mark.parametrize(("avg", "bright", "difference", "peak", "expected"), [
@@ -75,6 +51,29 @@ def test_resets_and_custom_thresholds(resv, up):
     assert not s.video(40, 720, 16, 16, 0)
 
 
+@pytest.mark.parametrize("silence,video", [(True, False), (False, True), (True, True), (False, False)])
+def test_unused_decoders_are_off(resv, up, silence, video):
+    if not silence:
+        resv.SILENCE_S = 0
+    if not video:
+        resv.BLACK_S = resv.FROZEN_S = 0
+    cmd = resv.content_cmd()
+    assert ("-vf" in cmd) == video
+    assert ("-af" in cmd) == silence
+    if not video and not silence:
+        assert "copy" in cmd and "-frames:v" in cmd
+
+
+def test_no_continuous_monitor_when_both_checks_off(resv, up, monkeypatch):
+    resv.BLACK_S = resv.FROZEN_S = resv.SILENCE_S = 0
+    up.rotation.failed = []
+    observer = Mock()
+    monkeypatch.setattr(resv, "ContentMonitor", observer)
+    up.response.read1.side_effect = [b"\x47" * 1880, b""]
+    up.drain(up.response)
+    observer.assert_not_called()
+
+
 @pytest.mark.parametrize("height", [None, 360, 432, 539, 540, 720, 1080])
 def test_promotion_floor_preserves_playback(resv, up, height):
     monitor = resv.ContentMonitor(Mock())
@@ -104,7 +103,7 @@ def test_promotion_stays_blocked_on_bad_stale_or_missing_analysis(resv, up):
     assert up.promotion_allowed()
     m.close()
     assert not up.promotion_allowed()
-    resv.PROMOTE_HEIGHT = resv.BLACK_S = resv.FROZEN_S = 0
+    resv.PROMOTE_HEIGHT = resv.BLACK_S = resv.FROZEN_S = resv.SILENCE_S = 0
     assert up.promotion_allowed()
 
 

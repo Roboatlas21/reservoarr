@@ -2,6 +2,11 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.14.1] — 2026-12-28
+
+- Removed the provider-specific clip signature. Independent audio and video switches control the ongoing cost of checking content. When both are on, a switch requires a black or frozen picture together with silence.
+- The promotion floor still applies with picture analysis off. A short backup header check supplies the resolution when both detectors are off.
+
 ## [6.14.0] — 2026-12-28
 
 - Automatic failover recognizes the known placeholder by its opening bytes. It can skip black or frozen keyframes accompanied by sustained silence while keeping earlier buffered video.

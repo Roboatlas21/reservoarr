@@ -196,7 +196,7 @@ RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 0.0))        # extra wa
 PROMOTE_S = env_num("RESV_PROMOTE_S", 12.0, above=True)               # sustained delivery before saving order
 # The failover plugin supplies the defaults. Existing hand-written profiles
 # keep their previous behaviour until they explicitly enable each check.
-CLIP_KIB = env_num("RESV_CLIP_KIB", 0, int)
+SILENCE_S = env_num("RESV_SILENCE_S", 0, int)
 BLACK_S = env_num("RESV_BLACK_S", 0, int)
 FROZEN_S = env_num("RESV_FROZEN_S", 0, int)
 QUIET_DB = env_num("RESV_QUIET_DB", 55, int)
@@ -3169,34 +3169,8 @@ class AnalysisTrace:
         self.last, self.media, self.waited = now, media, waited
 
 
-# Exact leading bytes of the verified 599.97s placeholder. The 1 KiB test
-# releases ordinary feeds early, and can never reject a stream on its own.
-PLACEHOLDER = {
-    1: "5c945c20f5e1810930c77b98a8abbbff51f1dc87135f918c3c4b4158116b288d",
-    8: "63be76423357fd3365bd1db92b50b810f331e7ab532a07ee645cf5cebc60629a",
-    32: "bb62f88a9e016e9e6ca3080b1bd53a5577795ef327da5198fd3f96e73e8c56bf",
-    128: "e0365de7fe20d4f6eae1c93cd3491aa2bbe895f8a29f47131c45b9aaba5d0fc6",
-}
-
-
-class ClipCheck:
-    def __init__(self, kib):
-        self.size = kib * 1024
-        self.prefix = bytearray()
-
-    def feed(self, data):
-        if self.prefix is None:
-            return data
-        self.prefix.extend(data)
-        if len(self.prefix) < 1024:
-            return b""
-        if hashlib.sha256(self.prefix[:1024]).hexdigest() == PLACEHOLDER[1]:
-            if len(self.prefix) < self.size:
-                return b""
-            if hashlib.sha256(self.prefix[:self.size]).hexdigest() == PLACEHOLDER[self.size // 1024]:
-                raise ValueError(f"known placeholder clip ({self.size // 1024} KiB match)")
-        result, self.prefix = bytes(self.prefix), None
-        return result
+def video_checks():
+    return bool(BLACK_S or FROZEN_S)
 
 
 class ContentState:
@@ -3208,12 +3182,13 @@ class ContentState:
     def reset(self):
         self.dark = self.still = self.quiet = None
         self.audio_end = self.video_time = None
-        self.picture = None
+        self.picture = self.source_height = self.audio_seen = None
 
     def audio(self, pts, peak):
         if self.audio_end is None or abs(pts - self.audio_end) > 0.05:
             self.quiet = None
         self.audio_end = pts + 0.25
+        self.audio_seen = time.monotonic()
         if peak > -QUIET_DB:
             self.quiet = None
         elif self.quiet is None:
@@ -3240,17 +3215,28 @@ class ContentState:
         return self.check()
 
     def check(self):
-        if self.quiet is None or self.video_time is None:
+        if SILENCE_S and self.quiet is None:
             return None
-        end = min(self.audio_end, self.video_time)
+        if not video_checks():
+            if SILENCE_S and self.audio_end - self.quiet >= SILENCE_S:
+                return "silent", self.quiet, self.audio_end - self.quiet
+            return None
+        if self.video_time is None:
+            return None
+        # In combined mode require overlap for the entire picture threshold.
+        # The separate audio-only duration does not override either picture limit.
+        end = min(self.audio_end, self.video_time) if SILENCE_S else self.video_time
         for kind, since, limit in (("black", self.dark, BLACK_S), ("frozen", self.still, FROZEN_S)):
             if limit and since is not None:
-                start = max(since, self.quiet)
+                start = max(since, self.quiet) if SILENCE_S else since
                 if end - start >= limit:
                     return kind, start, end - start
         return None
 
     def promotable(self, now):
+        if not video_checks():
+            audible = self.audio_seen is not None and now - self.audio_seen <= 5 and self.quiet is None
+            return (self.source_height or 0) >= PROMOTE_HEIGHT and (not SILENCE_S or audible)
         picture = self.picture
         if picture is None:
             return False
@@ -3260,20 +3246,26 @@ class ContentState:
 
 
 def content_cmd():
-    # Discard non-keyframes in the decoder, before scaling. FFmpeg emits the
-    # original height and thumbnail statistics, never raw frames, to Python.
-    return [
+    # Only map the enabled tracks. Height-only probation reads the header
+    # once and stops. Audio-only operation avoids ongoing video decoding.
+    cmd = [
         FFMPEG_BIN, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
         "-filter_threads", "1", "-threads", "1", "-skip_frame", "nokey",
         "-probesize", "400000", "-analyzeduration", "500000", "-protocol_whitelist", "pipe",
-        "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf", "showinfo@src=checksum=0,scale=64:36:flags=area:out_range=tv,format=yuv420p,"
-               "signalstats,metadata@pic=mode=print",
-        "-af", "aresample=8000,asetnsamples=n=2000,astats=metadata=1:reset=1:"
-               "measure_perchannel=none:measure_overall=Peak_level,"
-               "ametadata@vol=print:key=lavfi.astats.Overall.Peak_level",
-        "-fps_mode", "passthrough", "-f", "null", "-",
+        "-f", "mpegts", "-i", "pipe:0",
     ]
+    if video_checks():
+        cmd += ["-map", "0:v:0", "-vf",
+                "showinfo@src=checksum=0,scale=64:36:flags=area:out_range=tv,format=yuv420p,"
+                "signalstats,metadata@pic=mode=print", "-fps_mode", "passthrough"]
+    if SILENCE_S:
+        cmd += ["-map", "0:a:0?" if video_checks() else "0:a:0", "-af",
+                "aresample=8000,asetnsamples=n=2000,astats=metadata=1:reset=1:"
+                "measure_perchannel=none:measure_overall=Peak_level,"
+                "ametadata@vol=print:key=lavfi.astats.Overall.Peak_level"]
+    elif not video_checks():
+        cmd += ["-map", "0:v:0", "-c:v", "copy", "-frames:v", "1"]
+    return cmd + ["-f", "null", "-"]
 
 
 class ContentMonitor:
@@ -3354,6 +3346,12 @@ class ContentMonitor:
             self.proc.wait()
 
     def parse(self, line):
+        if not video_checks() and line.lstrip().startswith("Stream #0:") and ": Video:" in line:
+            match = re.search(r", \d{2,5}x(\d{2,5})(?:[ ,]|$)", line)
+            if match and self.state.source_height is None:
+                self.state.source_height = int(match[1])
+                if not SILENCE_S:
+                    self.close()
         if line.startswith("[showinfo@src "):
             match = re.search(r" s:\d+x(\d+) .*iskey:1", line)
             if match:
@@ -3401,7 +3399,6 @@ class SwitchingUpstream(Upstream):
     probe = None
     analysis_cut = None
     candidate = None
-    clip_check = None
     monitor = None
     content_cut = None
     promotion_hold = None
@@ -3409,11 +3406,10 @@ class SwitchingUpstream(Upstream):
 
     def drain(self, r):
         # Never compare different sources, including retries of the same URL.
-        self.clip_check = ClipCheck(CLIP_KIB) if CLIP_KIB in (8, 32, 128) else None
         self.content_cut = None
         self.promotion_hold = None
         base, clock = self.reservoir.in_total, self.parser.cum_pcr
-        if BLACK_S or FROZEN_S or (PROMOTE_HEIGHT and self.rotation.failed):
+        if video_checks() or SILENCE_S or (PROMOTE_HEIGHT and self.rotation.failed):
             self.monitor = ContentMonitor(lambda *args: self.bad_content(r, *args))
         try:
             super().drain(r)
@@ -3433,7 +3429,6 @@ class SwitchingUpstream(Upstream):
                         cut, cut_clock = offset, pcr
                 self.reservoir.reject_tail(cut, self.parser.cum_pcr - cut_clock, self.parser.video.pid, base)
                 self.mark_content_seam = True
-            self.clip_check = None
 
     def bad_content(self, live, kind, start, duration):
         with self.lock:
@@ -3442,18 +3437,21 @@ class SwitchingUpstream(Upstream):
                 return
             self.content_cut = start
             self.force.set()
-        log(f"failover: stream {self.rotation.current} {kind} and silent for {duration:.2f}s, skipping bad tail")
+        fault = kind + " and silent" if SILENCE_S and video_checks() else kind
+        log(f"failover: stream {self.rotation.current} {fault} for {duration:.2f}s, skipping bad tail")
         abort_read(live)
 
     def promotion_allowed(self):
-        if not (BLACK_S or FROZEN_S or PROMOTE_HEIGHT):
+        if not (video_checks() or SILENCE_S or PROMOTE_HEIGHT):
             return True
         monitor = self.monitor
-        if (monitor is not None and not monitor.done.is_set()
+        header_only = not (video_checks() or SILENCE_S)
+        if (monitor is not None and (header_only or not monitor.done.is_set())
                 and monitor.state.promotable(time.monotonic())):
             return True
         picture = monitor.state.picture if monitor is not None else None
-        height = picture[0] if picture else "unknown"
+        header = monitor.state.source_height if monitor is not None else None
+        height = picture[0] if picture else (header or "unknown")
         if self.promotion_hold != height:
             log(f"failover: holding promotion of {self.rotation.current}, "
                 f"height={height} minimum={PROMOTE_HEIGHT}, awaiting eligible picture", stderr=False)
@@ -3505,15 +3503,6 @@ class SwitchingUpstream(Upstream):
     def pass_on(self, data):
         if not data:
             return
-        if self.clip_check is not None:
-            try:
-                data = self.clip_check.feed(data)
-            except ValueError:
-                log(f"failover: stream {self.rotation.current} rejected, known {CLIP_KIB} KiB clip fingerprint")
-                raise
-            if not data:
-                return
-            self.clip_check = None
         if self.monitor is not None and self.response is not None:
             if self.monitor.proc is None and not self.monitor.done.is_set():
                 self.monitor.start()

@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.14.0"
+    version = "6.14.1"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -46,12 +46,12 @@ class Plugin:
     target_default = 60
     reserve_wait_default = "0"
     content_options = (
-        ("clip_kib", "Known clip match (KiB)", 32, (0, 8, 32, 128),
-         "Reject the verified 10-minute placeholder at the start of a feed. Choose 8, 32 or 128 KiB. Zero disables it."),
-        ("black_s", "Black picture with silence (seconds)", 10, range(601),
-         "Switch after this many seconds of black keyframes and silent audio. Zero disables this check."),
-        ("frozen_s", "Frozen picture with silence (seconds)", 20, range(601),
-         "Switch after this many seconds of still keyframes and silent audio. Zero disables this check."),
+        ("silence_s", "Silence alone (seconds)", 20, range(1, 601),
+         "Only used with audio detection on and video detection off. Choose 1 to 600 seconds."),
+        ("black_s", "Black picture (seconds)", 10, range(601),
+         "Seconds of black keyframes. Also requires silence when audio detection is on. Zero disables this check."),
+        ("frozen_s", "Frozen picture (seconds)", 20, range(601),
+         "Seconds of still keyframes. Also requires silence when audio detection is on. Zero disables this check."),
         ("quiet_db", "Silence threshold (dB below full scale)", 55, range(1, 101),
          "55 means audio peaks at or below -55 dBFS count as silence. Higher numbers require quieter audio."),
         ("promote_height", "Minimum height for promotion (pixels)", 540, range(4321),
@@ -125,6 +125,22 @@ class Plugin:
                 "description": "With automatic failover enabled, allow this much extra time to build the "
                                "reserve on a fresh tune. Off keeps the normal prefill and your buffer target. "
                                "Run Generate Stream Profile to apply changes.",
+            },
+            {
+                "id": "detect_silence",
+                "label": "Detect silent audio",
+                "type": "boolean",
+                "default": True,
+                "description": "Check incoming audio. With both switches on, silence must overlap a black or frozen "
+                               "picture. With only audio on, prolonged silence triggers failover.",
+            },
+            {
+                "id": "detect_video",
+                "label": "Detect black or frozen pictures",
+                "type": "boolean",
+                "default": True,
+                "description": "Decode incoming keyframes. Turn off to save CPU. With only video on, black or "
+                               "frozen pictures trigger failover even when audio is playing.",
             },
             *[{"id": key, "label": label, "type": "number", "default": default, "description": description}
               for key, label, default, _, description in self.content_options],
@@ -363,6 +379,10 @@ class Plugin:
             if not isinstance(wait, str) or wait not in self.reserve_wait_options:
                 return {"status": "error",
                         "message": "Choose an Extra startup wait from Off to 2 seconds, then generate again."}
+            audio = self.settings.get("detect_silence", True)
+            video = self.settings.get("detect_video", True)
+            if not isinstance(audio, bool) or not isinstance(video, bool):
+                return {"status": "error", "message": "Select the audio and video switches, then generate again."}
             content = []
             for field, label, default, allowed, _ in self.content_options:
                 value = self.settings.get(field, default)
@@ -371,10 +391,14 @@ class Plugin:
                 except (ValueError, TypeError, OverflowError):
                     number = -1.0
                 if isinstance(value, bool) or not number.is_integer() or int(number) not in allowed:
-                    choices = ("0, 8, 32 or 128" if field == "clip_kib"
-                               else f"{allowed.start} to {allowed.stop - 1}")
+                    choices = f"{allowed.start} to {allowed.stop - 1}"
                     return {"status": "error", "message": f"{label} requires a whole number ({choices})."}
+                if (field == "silence_s" and not audio) or (field in ("black_s", "frozen_s") and not video):
+                    number = 0
                 content.append(f"RESV_{field.upper()}={int(number)}")
+            if video and "RESV_BLACK_S=0" in content and "RESV_FROZEN_S=0" in content:
+                return {"status": "error",
+                        "message": "Choose a positive black or frozen duration, or turn video detection off."}
             key = Path(self.dst_dir) / "dispatcharr.key"
             try:
                 mode = key.stat().st_mode

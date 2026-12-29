@@ -382,7 +382,7 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
     assert shlex.split(profile.parameters) == [
         "RESV_FAILOVER=1", "RESV_CHANNEL_ID={channelId}",
         "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", "RESV_RESERVE_WAIT_S=0",
-        "RESV_CLIP_KIB=32", "RESV_BLACK_S=10", "RESV_FROZEN_S=20", "RESV_QUIET_DB=55",
+        "RESV_SILENCE_S=20", "RESV_BLACK_S=10", "RESV_FROZEN_S=20", "RESV_QUIET_DB=55",
         "RESV_PROMOTE_HEIGHT=540", *expected,
     ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
@@ -391,18 +391,42 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
     assert shlex.split(profile.parameters) == expected
 
 
+@pytest.mark.parametrize("audio", [True, False])
+@pytest.mark.parametrize("video", [True, False])
+def test_audio_and_video_switches_are_independent(box, audio, video):
+    plugin = box.load()
+    fields = {f["id"]: f for f in plugin.fields}
+    for name in ("detect_silence", "detect_video"):
+        assert fields[name]["type"] == "boolean" and fields[name]["default"] is True
+    key = box.dir / "dispatcharr.key"
+    key.write_text("test-value")
+    key.chmod(0o600)
+    run(plugin, "generate_profile", automatic_failover=True, detect_silence=audio, detect_video=video,
+        silence_s=30, black_s=7, frozen_s=15)
+    args = shlex.split(box.profiles[0].parameters)
+    assert f"RESV_SILENCE_S={30 if audio else 0}" in args
+    assert f"RESV_BLACK_S={7 if video else 0}" in args
+    assert f"RESV_FROZEN_S={15 if video else 0}" in args
+    assert "RESV_PROMOTE_HEIGHT=540" in args
+    with pytest.raises(RuntimeError, match="switches"):
+        run(plugin, "generate_profile", automatic_failover=True, detect_video="false")
+    with pytest.raises(RuntimeError, match="positive black or frozen"):
+        run(plugin, "generate_profile", automatic_failover=True, detect_video=True, black_s=0, frozen_s=0)
+    assert args == shlex.split(box.profiles[0].parameters)
+
+
 def test_content_profile_settings(box):
     plugin = box.load()
     key = box.dir / "dispatcharr.key"
     key.write_text("test-value")
     key.chmod(0o600)
-    settings = dict(clip_kib=128, black_s="0", frozen_s=35, quiet_db=67, promote_height=720)
+    settings = dict(silence_s=31, black_s="0", frozen_s=35, quiet_db=67, promote_height=720)
     assert settings.keys() <= {f["id"] for f in plugin.fields if f["type"] == "number"}
     run(plugin, "generate_profile", automatic_failover=True, **settings)
     old = box.profiles[0].parameters
     for field, value in settings.items():
         assert f"RESV_{field.upper()}={value} " in old
-    for field, value in (("clip_kib", 17), ("black_s", None), ("black_s", -1), ("quiet_db", False),
+    for field, value in (("silence_s", 0), ("black_s", None), ("black_s", -1), ("quiet_db", False),
                          ("promote_height", "540 RESV_TARGET_S=1"), ("frozen_s", 2.5)):
         with pytest.raises(RuntimeError, match="whole number"):
             run(plugin, "generate_profile", automatic_failover=True, **{field: value})

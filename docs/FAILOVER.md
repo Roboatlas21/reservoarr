@@ -19,17 +19,24 @@ After changing any setting, save and generate the profile again. The change take
 
 ## Picture checks and promotion
 
-The following settings apply with automatic failover enabled. Zero disables the corresponding check or the minimum height. The silence threshold accepts values from 1 to 100.
+Two switches control the analysis cost when automatic failover is enabled. Both default to on. Save your changes and run **Generate Stream Profile**. The new settings apply on the next fresh tune.
+
+| Detect silent audio | Detect black or frozen pictures | When the worker switches |
+| --- | --- | --- |
+| On | On | Silence overlaps a black or frozen picture for the full picture threshold. |
+| On | Off | Sustained silence alone triggers a switch. Video decoding stops after the input probe. |
+| Off | On | A black or frozen picture can trigger a switch even with audible commentary. |
+| Off | Off | Only the existing stream delivery rules trigger a switch. A backup gets a brief header check if a minimum height is set. |
 
 | Plugin setting | Default | Profile variable | Effect |
 | --- | ---: | --- | --- |
-| Known clip match (KiB) | 32 | `RESV_CLIP_KIB` | Reject the verified 599.97-second placeholder before playback. Values are 0, 8, 32 or 128. |
-| Black picture with silence (seconds) | 10 | `RESV_BLACK_S` | Require overlapping black keyframes and silent audio for 1 to 600 seconds. |
-| Frozen picture with silence (seconds) | 20 | `RESV_FROZEN_S` | Require an unchanged nonblack picture and silent audio for 1 to 600 seconds. |
+| Silence alone (seconds) | 20 | `RESV_SILENCE_S` | 1 to 600 seconds in audio-only mode. With both switches on, the picture thresholds determine the required overlap. |
+| Black picture (seconds) | 10 | `RESV_BLACK_S` | 1 to 600 seconds of black keyframes. Zero disables this check. |
+| Frozen picture (seconds) | 20 | `RESV_FROZEN_S` | 1 to 600 seconds of unchanged nonblack keyframes. Zero disables this check. |
 | Silence threshold (dB below full scale) | 55 | `RESV_QUIET_DB` | 55 means the measured audio peaks must stay at or below −55 dBFS. |
 | Minimum height for promotion (pixels) | 540 | `RESV_PROMOTE_HEIGHT` | Require a measured video height of at least this many pixels before saving the order. Maximum 4320. |
 
-The first KiB screens out ordinary feeds. Only a matching SHA-256 fingerprint over the configured prefix rejects a feed. The signature is specific to the original transport bytes. Re-encoding or repackaging changes it.
+Turning a switch off writes zero for its duration variables in the generated command. The plugin retains the configured values for the next time you turn it on. Set minimum height to zero to remove the promotion floor.
 
 One background FFmpeg process reads a bounded copy of the incoming packets. It decodes keyframes, checks brightness and movement at 64×36 and compares those timestamps with quarter-second audio peaks. No second provider connection is opened. The checks use media time, so a burst can reveal a problem before the player reaches it. Missing audio evidence does not count as silence. On a match the worker requests the next source and skips the estimated bad part still in the reservoir. Already released video can still reach the player.
 
@@ -38,7 +45,7 @@ The checks sample pictures. A change between keyframes can be missed, long keyfr
 For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example uses a 60-second target, a 12-second dry exit, AAC and audio gap filling.
 
 ```text
-RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_CLIP_KIB=32 RESV_BLACK_S=10 RESV_FROZEN_S=20 RESV_QUIET_DB=55 RESV_PROMOTE_HEIGHT=540 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
+RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_SILENCE_S=20 RESV_BLACK_S=10 RESV_FROZEN_S=20 RESV_QUIET_DB=55 RESV_PROMOTE_HEIGHT=540 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
 ```
 
 | Profile option | Default | Meaning |

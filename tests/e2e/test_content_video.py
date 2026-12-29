@@ -10,14 +10,23 @@ import pytest
 pytestmark = [pytest.mark.e2e, pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")]
 
 
-@pytest.mark.parametrize(("source", "audio", "fault"), [
-    ("color=black", "anullsrc", "black"),
-    ("color=blue", "anullsrc", "frozen"),
-    ("color=blue", "sine", None),
-    ("testsrc2", "anullsrc", None),
+@pytest.mark.parametrize(("source", "audio", "mode", "fault"), [
+    ("color=black", "anullsrc", "both", "black"),
+    ("color=blue", "anullsrc", "both", "frozen"),
+    ("color=blue", "sine", "both", None),
+    ("testsrc2", "anullsrc", "both", None),
+    ("color=black", "sine", "video", "black"),
+    ("color=blue", "sine", "video", "frozen"),
+    ("testsrc2", "anullsrc", "audio", "silent"),
+    ("color=black", "sine", "audio", None),
+    ("testsrc2", "anullsrc", "off", None),
 ])
-def test_keyframe_failover(resv, stream, source, audio, fault):
-    resv.BLACK_S, resv.FROZEN_S, resv.PROMOTE_HEIGHT = 3, 4, 540
+def test_keyframe_failover(resv, stream, source, audio, mode, fault):
+    resv.BLACK_S, resv.FROZEN_S, resv.PROMOTE_HEIGHT, resv.SILENCE_S = 3, 4, 540, 5
+    if mode in ("audio", "off"):
+        resv.BLACK_S = resv.FROZEN_S = 0
+    if mode in ("video", "off"):
+        resv.SILENCE_S = 0
     data = subprocess.check_output([
         "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
         source + (":" if "=" in source else "=") + "size=640x360:rate=12",
@@ -27,7 +36,7 @@ def test_keyframe_failover(resv, stream, source, audio, fault):
     ], timeout=30)
     r = stream.reservoir
     up = resv.SwitchingUpstream("local", "ua", r, stream.parser, stream.stop)
-    up.rotation = SimpleNamespace(current=2, failed=[], detached=threading.Event(), external=False)
+    up.rotation = SimpleNamespace(current=2, failed=[1], detached=threading.Event(), external=False)
     r.put(b"prior" * 188)
     stream.parser.fed = r.in_total
     seen = []
@@ -42,6 +51,12 @@ def test_keyframe_failover(resv, stream, source, audio, fault):
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline and not up.force.wait(0.01):
                 s = up.monitor.state
+                if mode in ("off", "audio") and s.source_height and (
+                        (mode == "off" and up.monitor.done.is_set()) or (s.audio_end and s.audio_end > 6)):
+                    seen.append((s.source_height, up.promotion_allowed()))
+                    resv.PROMOTE_HEIGHT = 360
+                    assert up.promotion_allowed()
+                    break
                 if s.video_time and s.video_time > 6 and s.audio_end and s.audio_end > 6:
                     seen.append((s.picture[0], up.promotion_allowed()))
                     break
