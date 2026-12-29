@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.16.0"
+    version = "6.16.1"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"

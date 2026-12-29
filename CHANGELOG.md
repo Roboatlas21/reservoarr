@@ -2,6 +2,11 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.16.1] — 2026-12-29
+
+- A brief improvement cancels the pending switch while preserving the original startup deadline. To declare recovery after a deferral, require at least 0.5 seconds of usable reserve and at most 0.1 seconds of delivery shortfall.
+- Log usable reserve after deducting the unpaced head start. The five-second reserve cutoff, output timeout, content checks and backup promotion settings are unchanged.
+
 ## [6.16.0] — 2026-12-29
 
 - Give the first feed one chance to recover from a delayed startup burst while playback continues. The default 10-second window ends at five seconds of usable reserve. The default recovery allowance is three seconds.

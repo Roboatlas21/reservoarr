@@ -3543,16 +3543,19 @@ class StartupProtection:
     def __init__(self):
         self.started = time.monotonic()
         self.deferred = None
-        self.previous_loss = None
+        self.usable = 0.0
         self.filled = False
 
     def measure(self, level, start_s):
         # Latch even a short peak between polls. The unpaced head start
         # is already promised to the player, so it cannot count as reserve.
-        if level.released_s is not None:
-            remaining = max(0.0, HEADSTART_S - (level.released_s - start_s))
-            if level.cush - remaining >= 5.0:
-                self.filled = True
+        if level.released_s is None:
+            self.usable = 0.0
+            return
+        remaining = max(0.0, HEADSTART_S - (level.released_s - start_s))
+        self.usable = max(0.0, level.cush - remaining)
+        if self.usable >= 5.0:
+            self.filled = True
 
     def next_poll(self, last_write):
         if self.deferred is None:
@@ -3569,10 +3572,12 @@ class StartupProtection:
         last = up.rotation.last_write
         idle = None if last is None else max(0.0, now - last)
         held = 0 if self.deferred is None else now - self.deferred
+        # A flat or improving sample cancels the pending cut in watch_analysis.
+        # Keep the original deadline until the feed has actually rebuilt reserve.
+        usable = max(0.0, min(reserve, self.usable))
+        recovered = self.deferred is not None and usable >= 0.5 and loss <= 0.1 + 1e-6
         if self.filled:
             reason = "reserve_ready"
-        elif self.previous_loss is not None and loss <= self.previous_loss + 0.01:
-            reason = "recovered"
         elif age >= STARTUP_WINDOW_S:
             reason = "window_elapsed"
         elif self.deferred is not None and held >= STARTUP_RECOVERY_S:
@@ -3583,13 +3588,14 @@ class StartupProtection:
             reason = "no_video_output"
         elif idle is not None and idle >= 4.0:
             reason = "output_idle"
+        elif recovered:
+            reason = "recovered"
         elif not confirmed:
             return False
         else:
             # Keep half a second for the last packet and another half for
             # jitter before Dispatcharr's five-second timeout. Never slide
             # the recovery deadline forward on another confirmation.
-            self.previous_loss = loss
             if self.deferred is not None:
                 return True
             self.deferred = now
@@ -3598,7 +3604,8 @@ class StartupProtection:
             up.startup = None
         pipe = "n/a" if idle is None else f"{idle:.2f}s"
         log(f"failover: startup stream={up.rotation.current} reason={reason} "
-            f"age={age:.2f}s held={held:.2f}s reserve={reserve:.2f}s loss={loss:.2f}s pipe_idle={pipe}",
+            f"age={age:.2f}s held={held:.2f}s reserve={reserve:.2f}s usable={usable:.2f}s "
+            f"loss={loss:.2f}s pipe_idle={pipe}",
             stderr=False)
         return reason == "defer"
 

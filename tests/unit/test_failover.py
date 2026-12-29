@@ -566,7 +566,8 @@ def test_startup_cold_burst_recovers_without_rotation(resv, startup):
 
     trace = watch(refill, prefill=3)
     assert trace.count("reason=defer ") == 1
-    assert "reason=recovered" in trace and "decision=startup_defer" in trace
+    # The burst cancels the cut, but no usable reserve was measured in this trace.
+    assert "reason=recovery_elapsed" in trace and "decision=startup_defer" in trace
     assert "decision=switch" not in trace
     resv.abort_read.assert_not_called()
     assert up.startup is None
@@ -657,14 +658,82 @@ def test_startup_latches_usable_reserve_between_polls(resv, startup):
     resv.abort_read.assert_called_once_with(up.response)
 
 
+@pytest.mark.parametrize(("loss", "cushion", "released", "recovered"), [
+    (0.10, 0.50, 5, True),       # inclusive cutoffs
+    (0.11, 0.50, 5, False),
+    (0.00, 0.49, 5, False),
+    (0.00, 0.00, 5, False),      # caught up, nothing banked
+    (0.00, 2.49, 3, False),      # two seconds still promised to the player
+    (0.09, 2.50, 3, True),
+    (0.00, 4.00, None, False),   # no usable clock
+    (0.80, 0.00, 5, False),
+    (1.00, 1.00, 5, False),      # loss stopped growing
+])
+def test_startup_recovery_requires_usable_media_and_low_loss(startup, loss, cushion, released, recovered):
+    up, _, _, watch = startup
+
+    def tick(now):
+        if now == 2:
+            up.parser.cum_pcr += 1.5 - loss
+            up.cushion = (cushion, 0, now)
+            up.startup.measure(SimpleNamespace(released_s=released, cush=cushion), 0)
+
+    trace = watch(tick, until=2)
+    assert ("reason=recovered" in trace) == recovered
+    assert (up.startup is None) == recovered
+    assert "decision=switch" not in trace
+    if recovered:
+        assert "usable=0.50s" in trace
+    else:
+        assert up.startup.deferred == 1.5
+
+
+@pytest.mark.parametrize(("after_dip", "expected"), [
+    ([.68, .58, .31, .501, .80], 8.01),  # matches the logged East samples
+    ([.61, .75, 1.01, 1.21, 1.60], 8.01),
+    ([.61, .75, .22, 0, 0], None),       # another slowdown, then a real refill
+])
+def test_startup_east_empty_dip_preserves_only_original_deadline(resv, startup, after_dip, expected):
+    up, _, clock, watch = startup
+    # Reconstruct a first deferral at 5.01 s and an improvement at 5.51 s.
+    # The first feed has no usable reserve at either point.
+    losses = iter([0, .2, .55, .9, .8, *after_dip])
+
+    def tick(now):
+        loss = next(losses, 0)
+        up.parser.cum_pcr = now - 2.61 - loss
+        up.rotation.last_write = now - .43
+        if now >= 7.5 and loss == 0:
+            up.parser.cum_pcr += 2
+            up.cushion = (1.0, 0, now)
+            if up.startup:
+                up.startup.measure(SimpleNamespace(released_s=5, cush=1.0), 0)
+
+    trace = watch(tick, prefill=3.01, until=8.1)
+    assert trace.count("reason=defer ") == 1
+    assert "reason=defer age=5.01s" in trace
+    assert "decision=cancel" in trace
+    if expected is None:
+        assert trace.count("decision=startup_defer") >= 2
+        assert "reason=recovered age=7.51s" in trace
+        resv.abort_read.assert_not_called()
+    else:
+        assert "reason=recovery_elapsed age=8.01s held=3.00s" in trace
+        assert "reason=recovered" not in trace
+        assert clock.now == pytest.approx(expected)
+        resv.abort_read.assert_called_once_with(up.response)
+
+
 def test_startup_recovery_cannot_buy_a_second_allowance(resv, startup):
     up, _, clock, watch = startup
 
-    def partial_recovery(now):
+    def full_recovery(now):
         if now == 2:
-            up.parser.cum_pcr += 2
+            up.parser.cum_pcr += 4
+            up.cushion = (1.1, 0, now)
+            up.startup.measure(SimpleNamespace(released_s=5, cush=1.1), 0)
 
-    trace = watch(partial_recovery)
+    trace = watch(full_recovery)
     assert trace.count("reason=defer ") == 1 and "reason=recovered" in trace
     assert clock.now == 3
     resv.abort_read.assert_called_once_with(up.response)
