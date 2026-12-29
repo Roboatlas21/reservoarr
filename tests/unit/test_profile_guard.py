@@ -170,7 +170,8 @@ def test_refusal_does_not_fetch_rotate_or_reorder(resv, stream, guards, profile,
     assert up.guard.sock is None
 
 
-def test_response_closes_before_freeing_slot(resv, stream, guards, profile, monkeypatch):
+@pytest.mark.parametrize("finish", ["stop", "eof", "error"])
+def test_response_closes_before_freeing_slot(resv, stream, guards, profile, monkeypatch, finish):
     url = "http://offline"
     state = dict(started_at=1, buffer_index=0, stream_id=7, m3u_profile_id=profile,
                  url=url, client_count=1)
@@ -188,12 +189,19 @@ def test_response_closes_before_freeing_slot(resv, stream, guards, profile, monk
             return True
         return False
 
+    def read(size):
+        stream.stop.set()
+        if finish == "error":
+            raise OSError("interrupted read")
+        return b""
+
     def open_response(*args, **kwargs):
         observed.append(("open", busy()))
-        return SimpleNamespace(geturl=lambda: url, close=lambda: observed.append(("close", busy())))
+        return SimpleNamespace(geturl=lambda: url, read=read, close=lambda: observed.append(("close", busy())))
 
     monkeypatch.setattr(resv.urllib.request, "urlopen", open_response)
-    up.drain = lambda response: stream.stop.set()
+    if finish == "stop":
+        up.drain = lambda response: stream.stop.set()
     up.run()
     assert observed == [("open", True), ("close", True)]
     assert not busy()

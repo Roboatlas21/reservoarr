@@ -119,6 +119,16 @@ def test_custom_window_count_gap_and_tolerances(resv, check, parser):
     assert send(check, parser, 24.1, 24.1)
 
 
+def test_ready_message_is_not_repeated_until_observation_restarts(resv, check, parser, monkeypatch):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda msg, **kwargs: logs.append(msg))
+    for t in range(1, 91):
+        if t == 60:
+            parser.cc_errors += 1
+        assert send(check, parser, t) == (30 <= t < 60 or t == 90)
+    assert sum("delivery-ready" in message for message in logs) == 2
+
+
 def test_logs_include_decisions_and_limit_repetition(resv, check, parser, monkeypatch):
     logs = []
     monkeypatch.setattr(resv, "log", lambda msg, **kwargs: logs.append(msg))

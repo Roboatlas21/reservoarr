@@ -229,10 +229,193 @@ def test_stop_during_single_source_retry(case):
     api.switch.assert_not_called()
 
 
+@pytest.mark.parametrize("stage", ["sources", "status", "buffering", "server", "write", "lost-reply"])
+def test_promotion_rechecks_after_temporary_failure(case, resv, stage, monkeypatch):
+    rotation, upstream, api, state = case
+    assert rotation.advance(upstream)
+    now = 40.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+    if stage == "buffering":
+        state["state"] = "buffering"
+    elif stage == "server":
+        api.status.side_effect = resv.ApiFailure(503)
+    elif stage in ("write", "lost-reply"):
+        api.save.side_effect = TimeoutError
+    else:
+        getattr(api, stage).side_effect = TimeoutError
+    rotation.confirmed()
+    assert not upstream.stop.is_set()
+    assert rotation.failed == [1]
+    # Don't hammer the API for each packet. A timed-out PATCH may have landed.
+    state["state"] = "active"
+    api.sources.side_effect = api.status.side_effect = api.save.side_effect = None
+    if stage == "lost-reply":
+        api.sources.return_value = ([2, 3, 1], {})
+    api.reset_mock()
+    for _ in range(20):
+        rotation.confirmed()
+    api.sources.assert_not_called()
+    now += 5
+    rotation.confirmed()
+    rotation.confirmed()
+    assert not rotation.failed
+    api.sources.assert_called_once()
+    if stage == "lost-reply":
+        api.save.assert_not_called()
+    else:
+        api.save.assert_called_once_with([2, 3, 1])
+
+
+@pytest.mark.parametrize("change", ["order", "session", "manual", "viewers", "detached", "channel", "denied"])
+def test_promotion_cancels_stale_retry(case, resv, change, monkeypatch):
+    rotation, upstream, api, state = case
+    assert rotation.advance(upstream)
+    now = 40.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+    state["state"] = "buffering"
+    rotation.confirmed()
+    assert rotation.failed == [1]
+    state["state"] = "active"
+    if change == "order":
+        api.sources.return_value = ([1, 3, 2], {})
+    elif change == "session":
+        state["started_at"] += 1
+    elif change == "manual":
+        rotation.external = True
+    elif change == "viewers":
+        state["client_count"] = 0
+    elif change == "detached":
+        rotation.detached.set()
+    elif change == "channel":
+        state["stream_id"] = 3
+    else:
+        api.sources.side_effect = resv.ApiFailure(403)
+    now += 5
+    rotation.confirmed()
+    assert not rotation.failed
+    api.save.assert_not_called()
+
+
+@pytest.mark.parametrize("during", ["sources", "status", "trickle"])
+def test_new_media_during_final_lookup(resv, trickle, monkeypatch, during):
+    up, api, state = trickle
+    state.update(state="active", cushion_remaining=4)
+    now = 0.0
+    up.parser.cum_pcr = 30
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def tick(dt):
+        nonlocal now
+        now += dt
+        up.cushion = (up.parser.cum_pcr - now, up.reservoir.in_total, now)
+        return up.force.is_set() or now > 14
+
+    def lookup(*, timeout):
+        nonlocal now
+        now += 0.15
+        up.parser.cum_pcr += 0.02 if during == "trickle" else now
+        up.reservoir.put(bytes(188 * 16))
+        # Pacer sampled the refill before the API returned. No pending bytes.
+        up.cushion = (up.parser.cum_pcr - now, up.reservoir.in_total, now)
+        return api.sources.return_value if during == "sources" else state
+
+    up.stop.wait = Mock(side_effect=tick)
+    if during == "sources":
+        api.sources.side_effect = lookup
+    else:
+        api.status.side_effect = lambda **kw: state if api.status.call_count == 1 else lookup(**kw)
+    up.watch_analysis()
+    assert api.sources.called
+    assert up.force.is_set() == (during == "trickle")
+    assert resv.abort_read.called == (during == "trickle")
+    if during != "trickle":
+        assert "decision=cancel" in Path(resv.LOG_FILE).read_text()
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_deferred_promotion_still_requires_healthy_media(resv, case, monkeypatch, fault):
+    rotation, upstream, api, state = case
+    assert rotation.advance(upstream)
+    stream = resv.Stream(upstream.url, upstream.ua, rotation=rotation)
+    up = stream.upstream
+    assert isinstance(up, resv.SwitchingUpstream)
+    up.response = Mock()
+    up.ingest = Mock()  # supply parsed clock samples directly
+    now = 0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+    up.parser.video.last = 0
+    up.candidate = resv.BackupHealth(now, up.parser)
+    state["state"] = "buffering"
+
+    def supply(t):
+        nonlocal now
+        now = t
+        up.parser.cum_pcr = now
+        up.parser.video.last = now * 90000
+        up.pass_on(bytes(188))
+
+    for t in (6, 12, 18, 24, 30):
+        supply(t)
+    assert up.candidate and rotation.failed == [1]
+    api.save.assert_not_called()
+    state["state"] = "active"
+    if fault:
+        up.parser.cc_errors += 1
+    supply(31)
+    api.save.assert_not_called()
+    supply(36)
+    if fault:
+        api.save.assert_not_called()
+        for t in (42, 48, 54, 60):
+            supply(t)
+        api.save.assert_not_called()
+        supply(61)
+    assert up.candidate is None and not rotation.failed
+    api.save.assert_called_once_with([2, 3, 1])
+
+
+def test_promotion_backoff_resets_on_new_source(case, resv, monkeypatch):
+    rotation, upstream, api, state = case
+    assert rotation.advance(upstream)
+    state["state"] = "buffering"
+    now = 10.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+    api.reset_mock()
+    for calls, delay in enumerate((5, 10, 20, 30, 30), 1):
+        rotation.confirmed()
+        now += delay - 0.01
+        rotation.confirmed()
+        assert api.status.call_count == calls
+        if calls < 5:
+            now += 0.01
+    api.save.assert_not_called()
+    state["state"] = "active"
+    assert rotation.advance(upstream)
+    rotation.confirmed()
+    api.save.assert_called_once_with([3, 1, 2])
+
+
+def test_failed_probe_is_repeated_on_retry(resv, case, monkeypatch):
+    rotation, upstream, api, _ = case
+    assert rotation.advance(upstream)
+    up = resv.Stream(upstream.url, upstream.ua, rotation=rotation).upstream
+    up.guard = Mock()
+    monkeypatch.setattr(resv.urllib.request, "urlopen", Mock(return_value=SimpleNamespace()))
+    up.open_source(None)
+    probe = up.probe
+    assert probe is not None
+    up.pass_on(bytes(188))
+    assert up.pending
+    up.open_source(None)
+    assert up.probe is not None and up.probe is not probe and not up.pending
+    assert not up.reservoir.bytes
+    api.save.assert_not_called()
+
+
 def test_keep_playing_when_order_write_fails(case):
     rotation, upstream, api, _ = case
     assert rotation.advance(upstream)
-    api.save.side_effect = TimeoutError
+    api.save.side_effect = ValueError("invalid order")
     rotation.confirmed()
     assert not upstream.stop.is_set() and not rotation.failed
 

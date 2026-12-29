@@ -96,7 +96,7 @@ def test_promotion_stays_blocked_on_bad_stale_or_missing_analysis(resv, up):
     assert not up.promotion_allowed()
     s.video(2, 720, 100, 200, 20)
     assert up.promotion_allowed()
-    assert not s.promotable(time.monotonic() + 11)
+    assert s.promotion_block(time.monotonic() + 11) == "stale-picture"
     s.video(4, 720, 100, 200, 0)
     assert not up.promotion_allowed()
     s.video(6, 720, 100, 200, 1)

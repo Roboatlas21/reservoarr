@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.15.1] — 2026-12-29
+
+- Recheck provider delivery immediately after the final Dispatcharr lookups. A catch-up burst can cancel the pending switch even if the pacer has already measured the new data.
+- Keep checking a qualified backup after temporary buffering or API failures. Re-read the order before each retry so a lost reply cannot trigger a duplicate priority update.
+- Share packet boundary and discontinuity handling, handoff timeouts and shutdown logic. Separate plugin validation from command generation and profile updates. Profile defaults and generated parameters are unchanged.
+
 ## [6.15.0] — 2026-12-29
 
 - Backup promotion now checks repeated refills, elapsed time, the delivery deficit and successive declines in refill peaks. Normal gaps between batches can recover. A single startup burst cannot qualify a stream.

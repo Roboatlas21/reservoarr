@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.15.0"
+    version = "6.15.1"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -45,7 +45,7 @@ class Plugin:
     src_script = plugin_dir / "reservoarr.py"
     target_default = 60
     reserve_wait_default = "0"
-    content_options = (
+    failover_options = (
         ("silence_s", "Silence alone (seconds)", 20, range(1, 601),
          "Only used with audio detection on and video detection off. Choose 1 to 600 seconds."),
         ("black_s", "Black picture (seconds)", 10, range(601),
@@ -83,11 +83,6 @@ class Plugin:
             return None
 
     def __init__(self):
-        # The settings come with each action (run()). Read from the database
-        # here they were never used, and a database error would have kept the
-        # plugin from loading, which is what the 6.10.2 fix is about.
-        self.settings = {}
-
         install_problem = self._ensure_installed()
         if install_problem:
             logger.error("reservoarr.py %s could not be installed. %s", self.version, install_problem)
@@ -155,7 +150,7 @@ class Plugin:
                                "frozen pictures trigger failover even when audio is playing.",
             },
             *[{"id": key, "label": label, "type": "number", "default": default, "description": description}
-              for key, label, default, _, description in self.content_options],
+              for key, label, default, _, description in self.failover_options],
             {
                 "id": "next_steps",
                 "label": "After you click Generate",
@@ -344,109 +339,105 @@ class Plugin:
     def _valid_profile_name(name):
         return bool(name) and bool(re.match(r"^[\w .\-]{1,64}$", name))
 
-    def _generate_profile(self):
-        name = (self.settings.get("profile_name") or "Reservoarr Failover").strip()
-        if not self._valid_profile_name(name):
-            return {"status": "error",
-                    "message": "Profile name must be 1-64 chars, letters/digits/space/.-_ only."}
-
-        # Older settings omit target_s. Only put a validated integer in the command.
-        value = self.settings.get("target_s", self.target_default)
+    @staticmethod
+    def _whole_number(value):
+        # Older settings may store numbers as strings. Never copy raw input
+        # into the generated command, including booleans or nonfinite floats.
         try:
-            target = float(value)
-        except (TypeError, ValueError, OverflowError):
-            target = 0.0
-        if isinstance(value, bool) or not target.is_integer() or target <= 0:
-            return {"status": "error",
-                    "message": "Buffer target must be a positive whole number of seconds."}
-        target = int(target)
+            number = float(value)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return int(number) if not isinstance(value, bool) and number.is_integer() else None
 
-        install_problem = self._ensure_installed()
-        if install_problem and not self._script_usable():
-            return {"status": "error", "message": install_problem}
+    def _failover_settings(self, settings):
+        wait = settings.get("reserve_wait_s", self.reserve_wait_default)
+        if type(wait) in (int, float):
+            wait = next((v for v in self.reserve_wait_options if float(v) == wait), None)
+        if not isinstance(wait, str) or wait not in self.reserve_wait_options:
+            raise ValueError("Choose an Extra startup wait from Off to 2 seconds, then generate again.")
+        audio = settings.get("detect_silence", True)
+        video = settings.get("detect_video", True)
+        if not isinstance(audio, bool) or not isinstance(video, bool):
+            raise ValueError("Select the audio and video switches, then generate again.")
 
+        thresholds = {}
+        for field, label, default, allowed, _ in self.failover_options:
+            value = self._whole_number(settings.get(field, default))
+            if value not in allowed:
+                raise ValueError(f"{label} requires a whole number ({allowed.start} to {allowed.stop - 1}).")
+            if (field == "silence_s" and not audio) or (field in ("black_s", "frozen_s") and not video):
+                value = 0
+            thresholds[field] = value
+        if thresholds["promote_deficit_ms"] > thresholds["promote_recovery_ms"]:
+            raise ValueError("Maximum deficit cannot exceed the refill tolerance.")
+        if video and not (thresholds["black_s"] or thresholds["frozen_s"]):
+            raise ValueError("Choose a positive black or frozen duration, or turn video detection off.")
+        key = Path(self.dst_dir) / "dispatcharr.key"
+        try:
+            info = key.stat()
+            usable = stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and os.access(key, os.R_OK) and info.st_size
+        except OSError:
+            usable = False
+        if not usable:
+            raise ValueError(f"Automatic failover needs a readable, private API key file at {key} (mode 600).")
+        return wait, thresholds
+
+    def _parameters(self, target, wait, thresholds):
+        args = []
+        if wait is not None:
+            args.extend(("RESV_FAILOVER=1", "RESV_CHANNEL_ID={channelId}",
+                         "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", f"RESV_RESERVE_WAIT_S={wait}"))
+            args.extend(f"RESV_{key.upper()}={value}" for key, value in thresholds.items())
+        args.extend((f"RESV_TARGET_S={target}", "RESV_DRY_EXIT_S=12", "RESV_AUDIO_CODEC=aac",
+                     "RESV_AUDIO_FILL_GAPS=1", "RESV_LOG_DIR=/data/reservoarr_failover/logs",
+                     shlex.quote(self.dst_script), "{streamUrl}", "{userAgent}"))
+        return " ".join(args)
+
+    def _existing_profile(self, name):
         existing = StreamProfile.objects.filter(name__iexact=name).first()
         if existing and existing.command != self.dst_script:
             try:
                 parameters = shlex.split(existing.parameters or "")
-            except ValueError:
-                return {"status": "error", "message": "Check the quoting in the existing profile parameters."}
+            except ValueError as exc:
+                raise ValueError("Check the quoting in the existing profile parameters.") from exc
             if existing.command != "/usr/bin/env" or self.dst_script not in parameters:
-                return {"status": "error", "message": "Choose another name. This profile belongs to a different installation."}
-        defaults = {
-            "command": "/usr/bin/env",
-            "parameters": (f"RESV_TARGET_S={target} RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac "
-                           "RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs "
-                           + shlex.quote(self.dst_script) + " {streamUrl} {userAgent}"),
-            "is_active": True,
-            "locked": False,
-        }
-        wait = None
-        if self.settings.get("automatic_failover") is True:
-            # Dispatcharr's select returns strings. Older settings lack this key.
-            # Only emit a fixed choice into the command, including explicit zero.
-            wait = self.settings.get("reserve_wait_s", self.reserve_wait_default)
-            if type(wait) in (int, float):
-                wait = next((value for value in self.reserve_wait_options if float(value) == wait), None)
-            if not isinstance(wait, str) or wait not in self.reserve_wait_options:
-                return {"status": "error",
-                        "message": "Choose an Extra startup wait from Off to 2 seconds, then generate again."}
-            audio = self.settings.get("detect_silence", True)
-            video = self.settings.get("detect_video", True)
-            if not isinstance(audio, bool) or not isinstance(video, bool):
-                return {"status": "error", "message": "Select the audio and video switches, then generate again."}
-            thresholds = {}
-            for field, label, default, allowed, _ in self.content_options:
-                value = self.settings.get(field, default)
-                try:
-                    number = float(value)
-                except (ValueError, TypeError, OverflowError):
-                    number = -1.0
-                if isinstance(value, bool) or not number.is_integer() or int(number) not in allowed:
-                    choices = f"{allowed.start} to {allowed.stop - 1}"
-                    return {"status": "error", "message": f"{label} requires a whole number ({choices})."}
-                if (field == "silence_s" and not audio) or (field in ("black_s", "frozen_s") and not video):
-                    number = 0
-                thresholds[field] = int(number)
-            if thresholds["promote_deficit_ms"] > thresholds["promote_recovery_ms"]:
-                return {"status": "error", "message": "Maximum deficit cannot exceed the refill tolerance."}
-            content = [f"RESV_{key.upper()}={value}" for key, value in thresholds.items()]
-            if video and not (thresholds["black_s"] or thresholds["frozen_s"]):
-                return {"status": "error",
-                        "message": "Choose a positive black or frozen duration, or turn video detection off."}
-            key = Path(self.dst_dir) / "dispatcharr.key"
-            try:
-                mode = key.stat().st_mode
-                usable = stat.S_ISREG(mode) and not mode & 0o077 and os.access(key, os.R_OK) and key.stat().st_size
-            except OSError:
-                usable = False
-            if not usable:
-                return {"status": "error",
-                        "message": f"Automatic failover needs a readable, private API key file at {key} (mode 600)."}
-            defaults["parameters"] = ("RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} "
-                                      + "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key "
-                                      + f"RESV_RESERVE_WAIT_S={wait} "
-                                      + " ".join(content) + " "
-                                      + defaults["parameters"])
-        if existing:
-            if existing.locked:
-                return {"status": "error",
-                        "message": f"Profile '{name}' exists and is locked — pick a different name."}
-            for k, v in defaults.items():
-                setattr(existing, k, v)
-            existing.save()
-            profile = existing
-            verb = "Updated"
-        else:
-            profile = StreamProfile(name=name, **defaults)
-            profile.save()
-            verb = "Created"
+                raise ValueError("Choose another name. This profile belongs to a different installation.")
+        if existing and existing.locked:
+            raise ValueError(f"Profile '{name}' exists and is locked — pick a different name.")
+        return existing
 
+    def _generate_profile(self, settings):
+        name = (settings.get("profile_name") or self.name).strip()
+        if not self._valid_profile_name(name):
+            return {"status": "error",
+                    "message": "Profile name must be 1-64 chars, letters/digits/space/.-_ only."}
+        target = self._whole_number(settings.get("target_s", self.target_default))
+        if target is None or target <= 0:
+            return {"status": "error", "message": "Buffer target must be a positive whole number of seconds."}
+        install_problem = self._ensure_installed()
+        if install_problem and not self._script_usable():
+            return {"status": "error", "message": install_problem}
+
+        wait, thresholds = None, {}
+        try:
+            existing = self._existing_profile(name)
+            if settings.get("automatic_failover") is True:
+                wait, thresholds = self._failover_settings(settings)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        profile = existing or StreamProfile(name=name)
+        profile.command = "/usr/bin/env"
+        profile.parameters = self._parameters(target, wait, thresholds)
+        profile.is_active = True
+        profile.locked = False
+        profile.save()
+        verb = "Updated" if existing else "Created"
         msg = f"{verb} '{name}' profile (command={profile.command}). Buffer target is {target}s"
         if wait is not None:
             msg += f". Extra startup wait is {self.reserve_wait_options[wait].lower()}"
 
-        if self.settings.get("set_as_default"):
+        if settings.get("set_as_default"):
             try:
                 from core.models import CoreSettings
                 CoreSettings._update_group(
@@ -472,9 +463,8 @@ class Plugin:
                            "install problem, reload the plugin to clear it."}
 
     def run(self, action: str, params: dict, context: dict):
-        self.settings = context.get("settings", {}) or {}
         if action == "generate_profile":
-            result = self._generate_profile()
+            result = self._generate_profile(context.get("settings") or {})
         elif action == "reinstall":
             result = self._reinstall()
         else:

@@ -95,7 +95,7 @@ With the default settings, the worker checks for a replacement under any of thes
 
 The worker initially budgets six seconds for a handoff and 1.5 seconds for observation and cutover. It measures recovery from the start of rotation until usable replacement video arrives. It learns slower handoffs immediately. After faster handoffs the estimate falls by up to 20% at a time. The worker bounds the estimate to 2–12 seconds before adding the observation allowance. Measurements last for this tune only.
 
-The shortfall must still be growing on a second observation. The worker checks the viewer, session, source and availability of a distinct alternative through the local API. A healthy client buffer is expected. The old feed gets up to half a second to finish a video packet before the connection closes. Buffered video continues playing while the normal fetcher opens and verifies the backup.
+The shortfall must still be growing on a second observation. The worker checks the viewer, session, source and availability of a distinct alternative through the local API. It measures the shortfall again after those lookups. If a burst has caught up or the shortfall is no longer growing, the switch is canceled. A healthy client buffer is expected. The old feed gets up to half a second to finish a video packet before the connection closes. Buffered video continues playing while the normal fetcher opens and verifies the backup.
 
 ## Fallbacks
 
@@ -138,7 +138,9 @@ The worker subtracts elapsed time from incoming media time (PCR). The deficit me
 
 A gap over eight seconds between recoveries, continuity errors, sync loss, PCR anomalies or video clock drift restart observation. A failed provisional source joins the failed list. The worker verifies the picture and configured height, then checks the active session, viewer and unchanged order before writing.
 
-Look for `promotion held`, `promotion reset` and `promotion delivery-ready` in the worker log. These include the stream ID, reason, elapsed observation time, refill count, gap, deficit and consecutive declines. A hold during a normal gap can clear as more packets arrive. A reset starts a new observation period. `holding promotion` gives the content or height reason if delivery passes but the media check fails. Only `promoted stream` confirms a successful save.
+Look for `promotion held`, `promotion reset` and `promotion delivery-ready` in the worker log. These include the stream ID, reason, elapsed observation time, refill count, gap, deficit and consecutive declines. A hold during a normal gap can clear as more packets arrive. A reset starts a new observation period. `holding promotion` gives the content or height reason if delivery passes but the media check fails.
+
+If the same tune is buffering or a local API request fails temporarily, `promotion deferred` gives the reason and minimum delay until the next attempt. The worker waits 5, 10, 20 and then 30 seconds between attempts. It keeps monitoring delivery and content throughout. A new attempt requires a healthy packet, an active viewer on the same source and session, and the original source order. A manual change cancels the pending update. After a lost reply the worker checks whether the requested order is already in place before writing. `promoted stream` records a successful write and `priorities verified` records an order already in place.
 
 When `RESV_REPLAY_SKIP=1`, a manual or automatic change of stream ID starts a new clock. The worker keeps the start of the replacement even if its timestamps overlap the old feed. A later reconnect to that same stream can skip video already received from it.
 

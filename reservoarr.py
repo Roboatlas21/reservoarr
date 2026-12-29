@@ -192,6 +192,11 @@ FAILOVER = os.getenv("RESV_FAILOVER") == "1"
 FAILOVER_MIN_S = env_num("RESV_FAILOVER_MIN_S", 12.0, above=True)
 FAILOVER_RESERVE_S = env_num("RESV_FAILOVER_RESERVE_S", 10.0, above=True)
 FAILOVER_OPEN_S = env_num("RESV_FAILOVER_OPEN_S", 8.0, above=True)
+SWITCH_TIMEOUT_S = 16             # Dispatcharr may wait 15s for the channel owner
+ATTACH_TIMEOUT_S = 5
+MANUAL_ATTACH_S = 1.5
+ADMISSION_WAIT_S = 1              # each of slot claim and first viewer registration
+STATUS_TIMEOUT_S = 0.5            # local API checks on the media and watcher paths
 RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 0.0))        # extra wait after normal prefill
 PROMOTE_S = env_num("RESV_PROMOTE_S", 30.0, above=True)
 PROMOTE_REFILLS = env_num("RESV_PROMOTE_REFILLS", 4, int, low=1)
@@ -1133,6 +1138,17 @@ class TsParser:
         return None if released is None else self.cum_pcr - released
 
 
+def video_start(data, offset, pid):
+    """First payload packet of a new video PES on this PID."""
+    return (data[offset] == 0x47 and data[offset + 1] & 0x40 and data[offset + 3] & 0x10
+            and ((data[offset + 1] & 31) << 8 | data[offset + 2]) == pid)
+
+
+def discontinuity_packet(pid, flags):
+    """Adaptation-only marker with the previous continuity counter, no lost payload."""
+    return bytes((0x47, pid >> 8, pid & 255, 0x20 | ((flags - 1) & 15), 183, 0x80)) + b"\xff" * 182
+
+
 class Reservoir:
     """The RAM buffer between the fetcher (put) and the pacer (take). Every
     field moves under `cond`; `in_total - bytes` is the released-or-flushed
@@ -1236,8 +1252,7 @@ class Reservoir:
                 for i in range(max(0, offset - pos), len(chunk) - 187, 188):
                     if pos + i - offset > 2 * 1024 * 1024:
                         return offset
-                    if (chunk[i] == 0x47 and chunk[i+1] & 0x40 and chunk[i+3] & 0x10
-                            and ((chunk[i+1] & 31) << 8 | chunk[i+2]) == pid):
+                    if video_start(chunk, i, pid):
                         return pos + i
             pos += len(chunk)
         return offset
@@ -1696,9 +1711,9 @@ class Upstream:
                 try:
                     self.drain(r)
                 finally:
-                    # Even if the aligner's last pass raised, close before
-                    # handing the channel back to Dispatcharr.
-                    if self.rotation:
+                    # The fetcher owns the response. Always close before rotation,
+                    # even if the aligner's last pass raised.
+                    with contextlib.suppress(Exception):
                         r.close()
             except AssignmentChanged as exc:
                 # The relay can still be waiting for the manual replacement.
@@ -1811,10 +1826,6 @@ class Upstream:
                 if aligner.lead or tail:
                     log(f"upstream connection ended: dropped {aligner.lead}B before its first TS packet "
                         f"and {tail}B of an unfinished last packet", stderr=False)
-            try:
-                r.close()
-            except Exception:
-                pass
 
     def pass_on(self, d):
         if d:
@@ -2420,11 +2431,13 @@ class Stream:
     """One tune: Upstream fills the Reservoir, pump() releases it to ffmpeg
     through the Pacer, and the watchers on both ends run beside it."""
 
-    def __init__(self, url, ua):
+    def __init__(self, url, ua, *, rotation=None):
         self.stop = threading.Event()
         self.parser = TsParser()
         self.reservoir = Reservoir(self.stop)
-        self.upstream = Upstream(url, ua, self.reservoir, self.parser, self.stop)
+        upstream = SwitchingUpstream if rotation is not None else Upstream
+        self.upstream = upstream(url, ua, self.reservoir, self.parser, self.stop)
+        self.upstream.rotation = rotation
         self.detector = CorruptionDetector()
         self.diagnostics = None
         self.decode = None                                            # DecodeMonitor when RESV_DECODE_MONITOR=1
@@ -2772,8 +2785,7 @@ class Dispatcharr:
         return order, eligible
 
     def switch(self, target):
-        # Dispatcharr can wait 15 seconds for the channel owner to confirm.
-        self.request("POST", f"/proxy/ts/change_stream/{self.uuid}", {"stream_id": target}, timeout=16)
+        self.request("POST", f"/proxy/ts/change_stream/{self.uuid}", {"stream_id": target}, timeout=SWITCH_TIMEOUT_S)
 
     def save(self, order):
         self.request("PATCH", self.path, {"streams": order})
@@ -2817,6 +2829,7 @@ class Rotation:
         self.recovery_started = None
         self.recovery_s = None
         self.needs_probe = False
+        self.promotion_due = self.promotion_delay = 0
         self.last_write = None
         self.attached = threading.Event()
         self.detached = threading.Event()
@@ -2838,7 +2851,7 @@ class Rotation:
         return bool(state.get("client_count")) and self.active_session(state)
 
     def resume_manual(self, upstream):
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + MANUAL_ATTACH_S
         while not self.external and not upstream.stop.is_set():
             if time.monotonic() >= deadline:
                 return False
@@ -2847,6 +2860,7 @@ class Rotation:
 
     def advance(self, upstream):
         """After EOF, read failure or stall. A rejected candidate never counts as failed."""
+        self.promotion_due = self.promotion_delay = 0
         if self.recovery_started is None:
             self.recovery_started = time.monotonic()
         try:
@@ -2937,7 +2951,7 @@ class Rotation:
         return True
 
     def _resume(self, upstream):
-        attached = self.attached.wait(5)
+        attached = self.attached.wait(ATTACH_TIMEOUT_S)
         with self.handoff_lock:
             if not attached or not self.replacement or upstream.stop.is_set():
                 upstream.stop.set()
@@ -2955,30 +2969,59 @@ class Rotation:
         return True
 
     def confirmed(self):
-        """The fetcher verified continued delivery. Recheck the live session before saving."""
-        failed, self.failed = self.failed, []
-        if not failed:
-            return
+        """Return False only while a healthy candidate needs another attempt."""
+        if not self.failed:
+            return True
+        if time.monotonic() < self.promotion_due:
+            return False
         try:
-            order, _ = self.api.sources()
-            if order != self.order or self.current not in order:
-                log("failover: channel edited during switch, leaving priorities alone")
-                return
-            state = self.api.status()
-            if (not self.matches(state, self.current) or state.get("state") != "active" or not state.get("client_count")
-                    or self.detached.is_set() or self.external):
-                log(f"failover: promotion skipped stream={self.current} reason=session-changed-or-inactive",
-                    stderr=False)
-                return
-            # A busy profile may have been skipped. Keep it ahead of failed
-            # sources, but make the verified winner first on the next tune.
-            new = [self.current] + [s for s in order if s != self.current and s not in failed] + failed
-            if new != order:
-                self.api.save(new)
-                log(f"failover: promoted stream {self.current}, moved failed streams {failed} to the end "
-                    f"({dispatch_snapshot(state)})")
+            retry = self._save_priority()
         except Exception as exc:
-            log(f"failover: priority update failed ({type(exc).__name__}), keeping playback")
+            retry = type(exc).__name__
+            transient = isinstance(exc, (OSError, http.client.HTTPException))
+            if isinstance(exc, ApiFailure):
+                code = exc.args[0]
+                transient = code in (408, 429) or 500 <= code < 600
+                retry = f"http-{code}"
+            if not transient:
+                log(f"failover: priority update failed ({retry}), keeping playback")
+                retry = None
+        if retry:
+            # Keep observing packets in the meantime. Never retry a PATCH
+            # blindly: a lost reply can mean the first write succeeded.
+            self.promotion_delay = min(30, self.promotion_delay * 2 or 5)
+            self.promotion_due = time.monotonic() + self.promotion_delay
+            log(f"failover: promotion deferred stream={self.current} reason={retry} "
+                f"retry_after={self.promotion_delay}s", stderr=False)
+            return False
+        self.failed.clear()
+        return True
+
+    def _save_priority(self):
+        """Re-read order and session on every attempt, including after a lost reply."""
+        order, _ = self.api.sources(timeout=STATUS_TIMEOUT_S)
+        # A busy profile may have been skipped. Keep it ahead of failed
+        # sources, but make the verified winner first on the next tune.
+        new = [self.current] + [s for s in self.order if s != self.current and s not in self.failed] + self.failed
+        if order == new:
+            log(f"failover: stream {self.current} already first, priorities verified", stderr=False)
+            return None
+        if order != self.order or self.current not in order:
+            log("failover: channel edited during switch, leaving priorities alone")
+            return None
+        state = self.api.status(timeout=STATUS_TIMEOUT_S)
+        if (not self.matches(state, self.current) or not state.get("client_count")
+                or self.detached.is_set() or self.external):
+            log(f"failover: promotion skipped stream={self.current} reason=session-changed-or-inactive",
+                stderr=False)
+            return None
+        if state.get("state") in ("buffering", "connecting", "initializing"):
+            return state["state"]
+        if state.get("state") == "active":
+            self.api.save(new)
+            log(f"failover: promoted stream {self.current}, moved failed streams {self.failed} to the end "
+                f"({dispatch_snapshot(state)})")
+        return None
 
 
 class ProfileUnavailable(Exception):
@@ -3033,7 +3076,7 @@ class ProfileGuard:
             limit = rotation.api.profile_limit(rotation.current, profile)
             # A stop can free Dispatcharr's counter just before the old
             # worker finishes closing. Wait locally, without probing media.
-            deadline = time.monotonic() + 1
+            deadline = time.monotonic() + ADMISSION_WAIT_S
             while True:
                 try:
                     self.claim(profile, limit)
@@ -3047,7 +3090,7 @@ class ProfileGuard:
             # input profile or a stream. Verify the assignment is still ours.
             # Dispatcharr starts the manager thread before registering the
             # first client. Only wait for an initial, still-connecting tune.
-            deadline = time.monotonic() + 1
+            deadline = time.monotonic() + ADMISSION_WAIT_S
             while True:
                 latest = rotation.api.status()
                 viewers = latest.get("client_count")
@@ -3090,7 +3133,7 @@ class BackupHealth:
 
     def __init__(self, now, parser, stream_id=None):
         self.stream_id = stream_id
-        self.last_report = self.last_reset = self.last_ready = -math.inf
+        self.last_report = self.last_reset = -math.inf
         self.reset(now, parser)
 
     @staticmethod
@@ -3098,6 +3141,7 @@ class BackupHealth:
         return (parser.sync_losses, parser.cc_errors, parser.pcr_back, parser.pcr_rejects, parser.pcr_disc)
 
     def reset(self, now, parser):
+        self.ready_reported = False
         self.start = self.recovered = self.group = now
         self.pts = self.last_pts = parser.video.last
         self.pcr = self.last_pcr = parser.cum_pcr
@@ -3184,9 +3228,11 @@ class BackupHealth:
         elif advanced < elapsed * 0.95 or video < elapsed * 0.90:
             reason = "media-rate"
         else:
-            if now - self.last_ready >= 10:
+            # Content may veto an otherwise healthy feed for hours. Report
+            # readiness once per observation window and retain hold samples.
+            if not self.ready_reported:
                 self.report(now, "delivery-ready", "caught-up")
-                self.last_ready = now
+                self.ready_reported = True
             return True
         if now - self.last_report >= 10:
             self.report(now, "held", reason)
@@ -3337,9 +3383,6 @@ class ContentState:
             return "frozen"
         return None
 
-    def promotable(self, now):
-        return self.promotion_block(now) is None
-
 
 def content_cmd():
     # Only map the enabled tracks. Height-only probation reads the header
@@ -3483,8 +3526,7 @@ def signal_content_cut(data, video_pid, audio_pid):
             break
         pid = ((data[i+1] & 31) << 8) | data[i+2]
         if data[i] == 0x47 and pid in pending and data[i+3] & 0x10:
-            cc = (data[i+3] - 1) & 15
-            markers.extend(bytes((0x47, pid >> 8, pid & 255, 0x20 | cc, 183, 0x80)) + b"\xff" * 182)
+            markers.extend(discontinuity_packet(pid, data[i+3]))
             pending.remove(pid)
     return bytes(markers) + data
 
@@ -3538,10 +3580,10 @@ class SwitchingUpstream(Upstream):
         abort_read(live)
 
     def promotion_allowed(self):
-        if not (video_checks() or SILENCE_S or PROMOTE_HEIGHT):
+        header_only = not (video_checks() or SILENCE_S)
+        if header_only and not PROMOTE_HEIGHT:
             return True
         monitor = self.monitor
-        header_only = not (video_checks() or SILENCE_S)
         reason = "analysis-unavailable"
         if monitor is not None and (header_only or not monitor.done.is_set()):
             reason = monitor.state.promotion_block(time.monotonic())
@@ -3566,8 +3608,8 @@ class SwitchingUpstream(Upstream):
             return self.force.is_set()
         # Allow the switch, attachment, admission, opening and validation.
         # Rejected reads and subsequent retries cannot extend this deadline.
-        return (now - start < 16 + 5 + 2 + 2 * FAILOVER_OPEN_S + 1
-                and (self.force.is_set() or self.rotation.failed))
+        limit = SWITCH_TIMEOUT_S + ATTACH_TIMEOUT_S + 2 * ADMISSION_WAIT_S + 2 * FAILOVER_OPEN_S + 1
+        return now - start < limit and (self.force.is_set() or bool(self.rotation.failed))
 
     def run(self):
         # The single fetcher owns the lease. A disposable bridge must never
@@ -3584,7 +3626,7 @@ class SwitchingUpstream(Upstream):
         if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
             raise AssignmentChanged("input command disconnected")
         # If every candidate failed, keep validating the last one on retry.
-        self.probe = TsParser() if self.rotation.needs_probe or self.probe is not None else None
+        self.probe = TsParser() if self.rotation.needs_probe else None
         self.pending = bytearray()
         try:
             response = urllib.request.urlopen(request, timeout=FAILOVER_OPEN_S)
@@ -3610,8 +3652,7 @@ class SwitchingUpstream(Upstream):
             # mid-picture produced decoder errors on the old feed's last frame.
             pid = self.parser.video.pid
             for i in range(0, len(data) - 187, 188):
-                if (data[i] == 0x47 and data[i + 1] & 0x40 and data[i + 3] & 0x10
-                        and ((data[i + 1] & 31) << 8 | data[i + 2]) == pid):
+                if video_start(data, i, pid):
                     self.force.set()
                     if i:
                         super().pass_on(data[:i])
@@ -3661,9 +3702,9 @@ class SwitchingUpstream(Upstream):
             if (self.candidate is not None and self.response is not None
                     and not self.force.is_set() and not self.stop.is_set()
                     and self.candidate.healthy(time.monotonic(), self.parser)
-                    and self.promotion_allowed() and not self.force.is_set()):
+                    and self.promotion_allowed() and not self.force.is_set()
+                    and self.rotation.confirmed()):
                 self.candidate = None
-                self.rotation.confirmed()
 
     def ingest(self, data):
         super().ingest(data)
@@ -3733,12 +3774,12 @@ class SwitchingUpstream(Upstream):
             if confirm:
                 # Never cut a trickling feed when we already know there is
                 # no distinct backup. The fetcher rechecks order on switch.
-                order, eligible = rot.api.sources(timeout=0.5)
+                order, eligible = rot.api.sources(timeout=STATUS_TIMEOUT_S)
                 excluded = {eligible.get(i) for i in [source, *rot.failed]}
                 if source not in order or not any(url not in excluded for url in eligible.values()):
                     self.analysis_check = "check=no_alternative"
                     return False
-            state = rot.api.status(timeout=0.5)
+            state = rot.api.status(timeout=STATUS_TIMEOUT_S)
             self.analysis_check = "check=status " + dispatch_snapshot(state)
             left = state.get("cushion_remaining")
             empty = type(left) in (int, float) and left == 0 and state.get("state") == "buffering"
@@ -3764,15 +3805,14 @@ class SwitchingUpstream(Upstream):
             loss = self.input_shortfall(live, history, now)
             early = loss > 0 and self.ready_for_switch(live, loss)
             shortfall = loss if early else 0.0
-            confirm = previous is not None and previous[0] is live and previous[1] == early
+            prior, previous = previous, None
+            confirm = prior is not None and prior[0] is live and prior[1] == early
             # Only act if the source is still losing ground. A burst that
             # catches up or a feed back at real time cancels confirmation.
-            if confirm and early and loss <= previous[2] + 0.01:
+            if confirm and early and loss <= prior[2] + 0.01:
                 self.analysis_check = "check=loss_not_growing"
                 trace.record(now, loss, "cancel")
-                previous = None
                 continue
-            previous = None
             if not self.switch_signal(live, confirm=confirm, shortfall=shortfall):
                 trace.record(now, loss, "hold")
                 continue
@@ -3780,10 +3820,19 @@ class SwitchingUpstream(Upstream):
                 trace.record(now, loss, "candidate")
                 previous = (live, early, loss)
                 continue
+            # The API calls can span a whole refill, including a fresh pacer
+            # sample. Recompute the debt locally, even if pending bytes are zero.
             with self.lock:
-                if not self.ready_for_switch(live, shortfall):
-                    continue
-                self.analysis_cut = live
+                if early:
+                    shortfall = loss = self.input_shortfall(live, history, time.monotonic())
+                recovered = early and loss <= prior[2] + 0.01
+                switch = not recovered and self.ready_for_switch(live, shortfall)
+                if switch:
+                    self.analysis_cut = live
+            if not switch:
+                self.analysis_check = "check=loss_recovered" if recovered else "check=state_changed"
+                trace.record(now, loss, "cancel")
+                continue
             trace.record(now, loss, "switch")
             if early:
                 log(f"failover: upstream shortfall {loss:.1f}s, local reserve {self.cushion[0]:.1f}s")
@@ -3863,8 +3912,7 @@ def protect_switch(pending, seen):
             seen.add(pid)
             flags = pending[offset + 3]
             if flags & 0x30 == 0x10:
-                marker = bytes((0x47, pid >> 8, pid & 255, 0x20 | ((flags - 1) & 15), 183, 0x80))
-                pending[offset:offset] = marker + b"\xff" * 182
+                pending[offset:offset] = discontinuity_packet(pid, flags)
                 offset += 188
         offset += 188
 
@@ -3978,7 +4026,7 @@ def bridge_hello(link):
     return hello
 
 
-def accept_bridge(listener, timeout=5, *, active=None):
+def accept_bridge(listener, timeout=ATTACH_TIMEOUT_S, *, active=None):
     """Wait for one valid local bridge within the original attach window."""
     listener.setblocking(False)
     start = time.monotonic()
@@ -4023,6 +4071,53 @@ def accept_bridge(listener, timeout=5, *, active=None):
             link.close()
 
 
+def wait_for_replacement(listener, stream, rotation):
+    """Detach once. A manual handoff must release the old input immediately."""
+    with rotation.handoff_lock:
+        rotation.detached.set()
+        manual = rotation.expected is None
+        if manual:
+            rotation.attached.clear()
+            rotation.replacement = None
+            rotation.external = True
+    if manual:
+        # Release immediately on stop, including while the pipe
+        # is idle. A manual replacement can reuse this session.
+        with stream.upstream.lock:
+            stream.upstream.force.set()
+            live = stream.upstream.response
+        abort_read(live)
+    # Dispatcharr can stop during a switch, before launching
+    # the replacement command. Don't tie up the old slot for
+    # the entire attach timeout when the session is gone.
+    timeout = MANUAL_ATTACH_S if manual else ATTACH_TIMEOUT_S
+    return accept_bridge(listener, timeout, active=lambda: not stream.stop.is_set() and rotation.has_viewers())
+
+
+def restore_output(link, pipe, history, state, origin, reconnect):
+    """Recover unpublished packets before waking the fetcher."""
+    if pipe is None:
+        if reconnect:
+            raise ValueError("unknown retained offset on legacy reconnect")
+        return None, history.rewind(state, origin)
+    tail = pipe.unread(reconnect=reconnect)
+    # Leave the old descriptor owned by the caller if setup raises.
+    replacement = RelayPipe(link, not reconnect)
+    replacement.prefix = pipe.prefix
+    if reconnect:
+        replacement.seen = pipe.seen
+    pipe.close()
+    return replacement, tail
+
+
+def stop_channel(listener, stream, rotation):
+    """Either the relay or the worker can initiate shutdown."""
+    listener.close()
+    stream.shutdown()
+    rotation.attached.set()
+    abort_read(stream.upstream.response)
+
+
 def relay_bridges(listener, link, reader, stream, rotation):
     """Preserve the writer across source changes in this tune only."""
     pending = bytearray()
@@ -4035,25 +4130,7 @@ def relay_bridges(listener, link, reader, stream, rotation):
             stream.diagnostics.attach(link)
         while not stream.stop.is_set():
             if link is None:
-                with rotation.handoff_lock:
-                    rotation.detached.set()
-                    manual = rotation.expected is None
-                    if manual:
-                        rotation.attached.clear()
-                        rotation.replacement = None
-                        rotation.external = True
-                if manual:
-                    # Release immediately on stop, including while the pipe
-                    # is idle. A manual replacement can reuse this session.
-                    with stream.upstream.lock:
-                        stream.upstream.force.set()
-                        live = stream.upstream.response
-                    abort_read(live)
-                # Dispatcharr can stop during a switch, before launching
-                # the replacement command. Don't tie up the old slot for
-                # the entire attach timeout when the session is gone.
-                replacement = accept_bridge(listener, 1.5 if manual else 5,
-                                            active=lambda: not stream.stop.is_set() and rotation.has_viewers())
+                replacement = wait_for_replacement(listener, stream, rotation)
                 if replacement is None:
                     return
                 link, url, ua = replacement
@@ -4062,20 +4139,7 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 if not target or not rotation.matches(state, target) or state["url"] != url:
                     raise ValueError("unexpected source or new session")
                 reconnect = url == stream.upstream.url
-                if pipe is not None:
-                    tail = pipe.unread(reconnect=reconnect)
-                    prefix = pipe.prefix
-                    seen = pipe.seen
-                    pipe.close()
-                    pipe = None
-                    pipe = RelayPipe(link, not reconnect)
-                    pipe.prefix = prefix
-                    if reconnect:
-                        pipe.seen = seen
-                else:
-                    if reconnect:
-                        raise ValueError("unknown retained offset on legacy reconnect")
-                    tail = history.rewind(state, rotation.origin)
+                pipe, tail = restore_output(link, pipe, history, state, rotation.origin, reconnect)
                 pending[:0] = tail
                 if stream.diagnostics is not None:
                     stream.diagnostics.attach(link, same_source=reconnect and target == rotation.current)
@@ -4124,10 +4188,7 @@ def relay_bridges(listener, link, reader, stream, rotation):
     except Exception as exc:
         log(f"failover: stopped unsafe handoff ({type(exc).__name__})")
     finally:
-        listener.close()
-        stream.shutdown()
-        rotation.attached.set()
-        abort_read(stream.upstream.response)
+        stop_channel(listener, stream, rotation)
         if pipe is not None:
             pipe.close()
         if link is not None:
@@ -4146,11 +4207,9 @@ def serve_channel(listener, channel):
     if not initial.get("stream_id") or initial.get("url") != url or float(initial["started_at"]) <= 0:
         raise ValueError("cannot identify Dispatcharr session")
     rotation = Rotation(api, initial, flushes_packets=api.flushes_packets())
-    stream = Stream(url, ua)
+    stream = Stream(url, ua, rotation=rotation)
     if STREAM_INFO or FFMPEG_STATS:
         stream.diagnostics = BridgeDiagnostics()
-    stream.upstream = SwitchingUpstream(url, ua, stream.reservoir, stream.parser, stream.stop)
-    stream.upstream.rotation = rotation
     reader, writer = os.pipe()
     os.dup2(writer, 1)
     os.close(writer)
@@ -4161,10 +4220,7 @@ def serve_channel(listener, channel):
     try:
         stream.run()
     finally:
-        stream.shutdown()
-        listener.close()
-        rotation.attached.set()
-        abort_read(stream.upstream.response)
+        stop_channel(listener, stream, rotation)
         # urlopen can still be waiting for headers, with no response for
         # abort_read to close. Keep the slot until the fetcher closes that
         # request or the opening timeout expires. The bridge can exit now.
