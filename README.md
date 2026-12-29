@@ -18,7 +18,9 @@ ends at five seconds of usable reserve. Set either startup protection threshold 
 The worker uses measured handoff times
 to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
 and by default must show at least 30 seconds of sustained delivery with four refills before it becomes
-the first choice for the next tune. The plugin exposes the promotion thresholds. Save and run
+the first choice for the next tune. By default, promotion allows a delivery deficit up to 500 ms and
+an estimated reserve loss up to 300 ms per 30 seconds, measured across refill peaks.
+The plugin exposes both limits. Save and run
 **Generate Stream Profile** after changing them.
 See the [failover setup and limits](docs/FAILOVER.md).
 Keep the private API key on the Dispatcharr server in `/data/reservoarr_failover/dispatcharr.key`

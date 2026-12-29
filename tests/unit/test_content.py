@@ -117,6 +117,20 @@ def test_stale_callback_cannot_abort_replacement(resv, up):
     resv.abort_read.assert_called_once_with(up.response)
 
 
+def test_promotion_uses_fresh_input_and_excludes_bad_tail(up):
+    up.parser.cum_pcr = 30
+    up.cushion = (10, 0, 1)
+    assert up.promotion_reserve() is None
+    up.released_s = 20
+    up.parser.cum_pcr += 6
+    assert up.promotion_reserve() == 16
+    up.reservoir.put(b"goodbad")
+    up.reservoir.reject_tail(4, 5)
+    assert up.promotion_reserve() == 11
+    up.released_s = 33
+    assert up.promotion_reserve() == 0
+
+
 def test_skip_only_rejected_interval(stream):
     r = stream.reservoir
     r.put(b"goodbad")

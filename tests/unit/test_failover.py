@@ -352,6 +352,7 @@ def test_deferred_promotion_still_requires_healthy_media(resv, case, monkeypatch
         now = t
         up.parser.cum_pcr = now
         up.parser.video.last = now * 90000
+        up.released_s = now - 5
         up.pass_on(bytes(188))
 
     for t in (6, 12, 18, 24, 30):
@@ -869,7 +870,7 @@ def test_provisional_backup_must_keep_delivering(resv, parser, fault):
             parser.video.last = int(parser.cum_pcr * 90000)
         if fault == "cc_error" and n == 20:
             parser.cc_errors += 1
-        assert not check.healthy(n / 2, parser)
+        assert not check.healthy(n / 2, parser, 20)
 
 
 def test_backup_health_allows_normal_bursts_and_timestamp_wrap(resv, parser):
@@ -878,7 +879,7 @@ def test_backup_health_allows_normal_bursts_and_timestamp_wrap(resv, parser):
     for n in range(3, 31, 3):
         parser.video.last = (n - 1) * 90000
         parser.cum_pcr = float(n)
-        assert check.healthy(n, parser) == (n == 30)
+        assert check.healthy(n, parser, 20) == (n == 30)
 
 
 def test_dont_rotate_to_a_failed_source_during_probation(trickle):

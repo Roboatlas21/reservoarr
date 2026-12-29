@@ -1,4 +1,4 @@
-"""Promotion observes actual delivery independently of playback and failover."""
+"""Backup promotion requires both sustained delivery and a stable reserve."""
 
 import pytest
 
@@ -9,10 +9,10 @@ def check(resv, parser):
     return resv.BackupHealth(0, parser, 123)
 
 
-def send(check, parser, now, media=None, video=None):
+def send(check, parser, now, media=None, video=None, reserve=20):
     parser.cum_pcr = now if media is None else media
     parser.video.last = round((parser.cum_pcr if video is None else video) * 90000)
-    return check.healthy(now, parser)
+    return check.healthy(now, parser, reserve)
 
 
 @pytest.mark.parametrize("cadence", [0.25, 1, 2, 4, 5, 6, 7.5, 8])
@@ -56,8 +56,85 @@ def test_big_startup_burst_cannot_mask_under_delivery(check, parser, rate):
 def test_incomplete_refill_is_held_until_caught_up(check, parser):
     for now in range(6, 30, 6):
         assert not send(check, parser, now)
-    assert not send(check, parser, 30, 29.699)
-    assert send(check, parser, 30.1, 29.8)
+    assert not send(check, parser, 30, 29.499)
+    assert send(check, parser, 30.1, 29.6)
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("bursts", [(5.8, 6.01), (5.85, 6.02)])
+def test_alternating_partial_recoveries_cannot_hide_drain(resv, check, parser, offset, bursts):
+    # Each pair of bursts loses 190 or 130 ms. A small gain on every other
+    # refill clears the consecutive-decline count and used to allow a save.
+    assert not send(check, parser, .125, 25, reserve=24.875)
+    media = 25
+    exposed = False
+    for n in range(25):
+        size = bursts[(n + offset) % 2]
+        for part in range(1, 65):
+            now = .125 + (n + 1) * 6 - (64 - part) * .1 / 64
+            pcr = media + part * size / 64
+            assert not send(check, parser, now, pcr, reserve=pcr - now)
+            if now >= 30.125 and check.deficit <= .5:
+                assert check.declines < resv.PROMOTE_DECLINES
+                assert check.reserve_drop_ms() > 300
+                exposed = True
+        media += size
+    assert exposed and check.start == 0
+    assert len(check.reserves) <= 6
+
+
+@pytest.mark.parametrize("limit, loss, allowed", [
+    (300, 300, True), (300, 301, False), (400, 301, True), (0, 0, True), (0, 1, False), (0, -500, True),
+])
+@pytest.mark.parametrize("window", [12, 30, 60])
+def test_reserve_loss_normalized_per_30_seconds(resv, check, parser, limit, loss, allowed, window):
+    resv.PROMOTE_S = window
+    resv.PROMOTE_TREND_MS = limit
+    for now in range(2, window + 1, 2):
+        ready = send(check, parser, now, reserve=12 - now * loss / 30000)
+        assert ready == (now == window and allowed)
+    assert check.deficit == 0
+    assert check.reserve_drop_ms() == pytest.approx(max(0, loss))
+
+
+def test_initial_fill_must_not_mask_a_shrinking_reserve(check, parser):
+    # Reproduce the misleading low first sample before the pacer settles.
+    assert not send(check, parser, .748, 24, reserve=18.978)
+    assert not check.reserves
+    for now, peak in ((6.271, 19.68), (12.266, 19.72), (18.258, 19.539), (24.257, 19.52), (30.2, 19.373)):
+        assert not send(check, parser, now, now + 23, reserve=peak)
+    assert check.deficit < .5 and check.declines == 0
+    assert check.reserve_drop_ms() > 300
+
+
+def test_one_peak_per_refill_despite_packet_splits(check, parser):
+    for now in range(6, 31, 6):
+        assert not send(check, parser, now - .2, now - 1, reserve=17)
+        assert send(check, parser, now, reserve=20) == (now == 30)
+    assert list(check.reserves) == [(t, 20) for t in range(6, 31, 6)]
+
+
+def test_trend_uses_intermediate_peaks_then_recovers(resv, check, parser, monkeypatch):
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda msg, **kwargs: logs.append(msg))
+    # Equal endpoints would hide the loss. Later steady refills replace it.
+    for now, peak in zip((6, 12, 18, 24, 30), (15, 16, 15, 14, 15), strict=True):
+        assert not send(check, parser, now, reserve=peak)
+    assert check.reserve_drop_ms() == pytest.approx(1000)
+    assert any("reason=reserve-trend" in m and "reserve_peaks=5" in m for m in logs)
+    for now in range(36, 73, 6):
+        ready = send(check, parser, now, reserve=15)
+    assert ready and check.reserve_drop_ms() == 0
+    assert check.reserves[0][0] == 48
+
+
+def test_require_measured_reserve_and_history(check, parser):
+    for now in range(6, 30, 6):
+        assert not send(check, parser, now, reserve=None)
+    assert not send(check, parser, 30)
+    assert check.reserve_drop_ms() is None
+    assert send(check, parser, 36)
+    assert not send(check, parser, 42, reserve=None)
 
 
 def test_one_early_peak_ages_out_after_normal_replenishment(check, parser):
@@ -92,7 +169,7 @@ def test_faults_restart_observation(check, parser, fault):
         assert not send(check, parser, now)
     if fault == "missing_pts":
         parser.video.last = None
-        assert not check.healthy(30, parser)
+        assert not check.healthy(30, parser, 20)
     elif fault == "video_drift":
         assert not send(check, parser, 30, video=28)
     elif fault == "video_stall":
@@ -101,7 +178,7 @@ def test_faults_restart_observation(check, parser, fault):
     else:
         setattr(parser, fault, 1)
         assert not send(check, parser, 30)
-    assert check.refills == 0 and check.start >= 30
+    assert check.refills == 0 and check.start >= 30 and not check.reserves
 
 
 def test_custom_window_count_gap_and_tolerances(resv, check, parser):
@@ -138,6 +215,8 @@ def test_logs_include_decisions_and_limit_repetition(resv, check, parser, monkey
     assert not send(check, parser, 31)
     assert len(logs) <= 5
     assert all("stream=123" in m and "refills=" in m and "deficit=" in m and "declines=" in m for m in logs)
+    assert "reserve_drop_ms_30s=unknown" in logs[0]
+    assert "reserve_drop_ms_30s=0.0 trend_limit_ms=300" in logs[-2]
     assert "reason=observation" in logs[0]
     assert "delivery-ready" in logs[-2]
     assert "reset" in logs[-1] and "reason=cc-error" in logs[-1]

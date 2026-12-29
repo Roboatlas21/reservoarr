@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.17.0] — 2026-12-29
+
+- Raise the default delivery deficit at promotion from 300 to 500 ms so a healthy burst can qualify with a little more timing variation.
+- Hold promotion when the trend across playable reserve peaks shows a loss above 300 ms per 30 seconds. This catches gradual drain even when small recoveries interrupt consecutive declines.
+- Expose both limits in the plugin and log the peak count, estimated drop and limit. Existing profiles retain their saved deficit setting. Save the desired values and run **Generate Stream Profile**. Playback, startup and switching timing are unchanged.
+
 ## [6.16.1] — 2026-12-29
 
 - A brief improvement cancels the pending switch while preserving the original startup deadline. To declare recovery after a deferral, require at least 0.5 seconds of usable reserve and at most 0.1 seconds of delivery shortfall.

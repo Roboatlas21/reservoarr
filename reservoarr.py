@@ -202,7 +202,8 @@ PROMOTE_S = env_num("RESV_PROMOTE_S", 30.0, above=True)
 PROMOTE_REFILLS = env_num("RESV_PROMOTE_REFILLS", 4, int, low=1)
 PROMOTE_GAP_S = env_num("RESV_PROMOTE_GAP_S", 8.0, above=True)
 PROMOTE_RECOVERY_MS = env_num("RESV_PROMOTE_RECOVERY_MS", 2000, int)
-PROMOTE_DEFICIT_MS = min(PROMOTE_RECOVERY_MS, env_num("RESV_PROMOTE_DEFICIT_MS", 300, int))
+PROMOTE_DEFICIT_MS = min(PROMOTE_RECOVERY_MS, env_num("RESV_PROMOTE_DEFICIT_MS", 500, int))
+PROMOTE_TREND_MS = env_num("RESV_PROMOTE_TREND_MS", 300, int)
 PROMOTE_DECLINES = env_num("RESV_PROMOTE_DECLINES", 4, int, low=1)
 STARTUP_WINDOW_S = min(30, env_num("RESV_STARTUP_WINDOW_S", 10, int))
 STARTUP_RECOVERY_S = min(4, env_num("RESV_STARTUP_RECOVERY_S", 3, int))
@@ -1559,6 +1560,7 @@ class Upstream:
 
     rotation = None
     cushion = None
+    released_s = None
     startup = None
 
     def __init__(self, url, ua, reservoir, parser, stop):
@@ -2659,6 +2661,10 @@ class Stream:
             startup = self.upstream.startup
             if startup is not None:
                 startup.measure(level, self.start_s)
+            # Publish the playback position. The fetcher can receive a whole
+            # burst before the next cushion measurement on this thread.
+            self.upstream.released_s = (None if level.released_s is None else
+                                        max(level.released_s, self.start_s + HEADSTART_S))
             self.upstream.cushion = (level.cush, received, time.monotonic())
             if d:
                 pacer.pace(len(d), level)
@@ -3153,14 +3159,30 @@ class BackupHealth:
         self.pcr = self.last_pcr = parser.cum_pcr
         self.counters = self.errors(parser)
         self.peaks = deque([(now, 0.0)])
+        self.reserves = deque()
         self.peak = self.prev_peak = self.deficit = self.refill_gap = 0.0
         self.refills = self.declines = self.prev_declines = 0
 
+    def reserve_drop_ms(self):
+        """Least-squares loss per 30 seconds, independent of the observation window."""
+        if len(self.reserves) < 2:
+            return None
+        mean = sum(t for t, _ in self.reserves) / len(self.reserves)
+        variance = sum((t - mean) ** 2 for t, _ in self.reserves)
+        # Center both axes so a flat reserve has exactly zero loss even
+        # when timestamps are large and the configured tolerance is zero.
+        base = self.reserves[0][1]
+        slope = sum((t - mean) * (s - base) for t, s in self.reserves) / variance
+        return max(0.0, -30000 * slope)
+
     def report(self, now, action, reason):
+        drop = self.reserve_drop_ms()
+        trend = "unknown" if drop is None else f"{drop:.1f}"
         log(f"failover: promotion {action} stream={self.stream_id} reason={reason} "
             f"age={now - self.start:.2f}s refills={self.refills}/{PROMOTE_REFILLS} "
             f"gap={now - self.recovered:.2f}s last_refill_gap={self.refill_gap:.2f}s deficit={self.deficit:.3f}s "
-            f"declines={self.declines}/{PROMOTE_DECLINES}", stderr=False)
+            f"declines={self.declines}/{PROMOTE_DECLINES} reserve_peaks={len(self.reserves)} "
+            f"reserve_drop_ms_30s={trend} trend_limit_ms={PROMOTE_TREND_MS}", stderr=False)
 
     def restart(self, now, parser, reason):
         if now - self.last_reset >= 2:
@@ -3169,13 +3191,22 @@ class BackupHealth:
         self.reset(now, parser)
         return False
 
-    def refill(self, now, lead):
+    def refill(self, now, lead, reserve):
         # Coalesce packet reads into one peak per second at most. For a
         # continuous feed this counts sustained delivery. For batched input
         # the first, partially recovered packet is rarely the true peak.
         gap = now - self.recovered
         self.recovered = now
-        if now - self.group >= 1:
+        new_group = now - self.group >= 1
+        # Unlike the delivery high-water mark, the trend needs every
+        # refill, including lower peaks. The initial fill precedes paced
+        # playback and can make a draining source look like it is gaining.
+        if reserve is not None and (new_group or self.refills):
+            if new_group or not self.reserves or self.reserves[-1][0] < self.group:
+                self.reserves.append((now, reserve))
+            elif reserve > self.reserves[-1][1]:
+                self.reserves[-1] = (now, reserve)
+        if new_group:
             self.refill_gap = gap
             self.prev_peak, self.prev_declines = self.peak, self.declines
             self.group, self.peak = now, lead
@@ -3192,7 +3223,7 @@ class BackupHealth:
         if self.refills:
             self.declines = self.prev_declines + 1 if self.peak < self.prev_peak - 1e-6 else 0
 
-    def healthy(self, now, parser):
+    def healthy(self, now, parser, reserve):
         pcr, pts = parser.cum_pcr, parser.video.last
         elapsed = now - self.start
         advanced = pcr - self.pcr
@@ -3202,6 +3233,9 @@ class BackupHealth:
         lead = advanced - elapsed
         while len(self.peaks) > 1 and now - self.peaks[0][0] > PROMOTE_S:
             self.peaks.popleft()
+        # Count a boundary refill only once in a window of regular bursts.
+        while self.reserves and now - self.reserves[0][0] >= PROMOTE_S:
+            self.reserves.popleft()
         self.deficit = max(0.0, self.peaks[0][1] - lead)
         counters = self.errors(parser)
         if counters != self.counters:
@@ -3221,7 +3255,7 @@ class BackupHealth:
         if abs(video - advanced) > 1:
             return self.restart(now, parser, "video-clock-drift")
         if self.deficit <= PROMOTE_RECOVERY_MS / 1000 + 1e-6:
-            self.refill(now, lead)
+            self.refill(now, lead, reserve)
 
         if self.deficit > PROMOTE_DEFICIT_MS / 1000 + 1e-6:
             reason = "delivery-deficit"
@@ -3233,6 +3267,10 @@ class BackupHealth:
             reason = "too-few-refills"
         elif advanced < elapsed * 0.95 or video < elapsed * 0.90:
             reason = "media-rate"
+        elif reserve is None or (drop := self.reserve_drop_ms()) is None:
+            reason = "reserve-history"
+        elif drop > PROMOTE_TREND_MS + 1e-6:
+            reason = "reserve-trend"
         else:
             # Content may veto an otherwise healthy feed for hours. Report
             # readiness once per observation window and retain hold samples.
@@ -3659,6 +3697,15 @@ class SwitchingUpstream(Upstream):
         log(f"failover: stream {self.rotation.current} {fault} for {duration:.2f}s, skipping bad tail")
         abort_read(live)
 
+    def promotion_reserve(self):
+        released = self.released_s
+        if released is None:
+            return None
+        seconds = self.parser.cum_pcr - released
+        if self.reservoir.rejected:
+            seconds -= self.reservoir.rejected_seconds()
+        return max(0.0, seconds)
+
     def promotion_allowed(self):
         header_only = not (video_checks() or SILENCE_S)
         if header_only and not PROMOTE_HEIGHT:
@@ -3780,12 +3827,13 @@ class SwitchingUpstream(Upstream):
                 self.candidate = BackupHealth(time.monotonic(), self.parser, self.rotation.current)
                 log(f"failover: provisional stream {self.rotation.current}, checking {PROMOTE_S:g}s of delivery "
                     f"refills={PROMOTE_REFILLS} max_gap={PROMOTE_GAP_S:g}s recovery={PROMOTE_RECOVERY_MS}ms "
-                    f"max_deficit={PROMOTE_DEFICIT_MS}ms max_declines={PROMOTE_DECLINES}", stderr=False)
+                    f"max_deficit={PROMOTE_DEFICIT_MS}ms trend_limit_ms={PROMOTE_TREND_MS} "
+                    f"max_declines={PROMOTE_DECLINES}", stderr=False)
         else:
             super().pass_on(data)
             if (self.candidate is not None and self.response is not None
                     and not self.force.is_set() and not self.stop.is_set()
-                    and self.candidate.healthy(time.monotonic(), self.parser)
+                    and self.candidate.healthy(time.monotonic(), self.parser, self.promotion_reserve())
                     and self.promotion_allowed() and not self.force.is_set()
                     and self.rotation.confirmed()):
                 self.candidate = None

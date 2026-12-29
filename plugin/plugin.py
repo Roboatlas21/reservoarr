@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.16.1"
+    version = "6.17.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -64,8 +64,11 @@ class Plugin:
          "Restart observation if delivery fails to catch up within 1 to 30 seconds. This does not delay failover."),
         ("promote_recovery_ms", "Refill tolerance (milliseconds)", 2000, range(3001),
          "Count a refill when the feed is this close to its best delivery level. Choose 0 to 3000 ms."),
-        ("promote_deficit_ms", "Maximum deficit at promotion (milliseconds)", 300, range(3001),
+        ("promote_deficit_ms", "Maximum deficit at promotion (milliseconds)", 500, range(3001),
          "Require this much or less outstanding loss before saving. Cannot exceed the refill tolerance."),
+        ("promote_trend_ms", "Maximum reserve drop per 30 seconds (milliseconds)", 300, range(30001),
+         "Fit a trend to usable reserve peaks over the promotion observation window. "
+         "Choose 0 to 30000 ms. Zero requires a flat or growing reserve."),
         ("promote_declines", "Consecutive falling peaks blocking promotion", 4, range(1, 31),
          "Hold promotion after 1 to 30 successively lower refill peaks."),
         ("startup_window_s", "Startup protection window (seconds)", 10, range(31),
