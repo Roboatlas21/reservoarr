@@ -43,6 +43,9 @@ class Plugin:
 
     plugin_dir = Path(__file__).resolve().parent
     src_script = plugin_dir / "reservoarr.py"
+    reserve_wait_default = "0"
+    reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",
+                            "1.5": "1.5 seconds", "2": "2 seconds"}
 
     @staticmethod
     def _parse_version(s):
@@ -90,6 +93,17 @@ class Plugin:
                                "/data/reservoarr_failover/dispatcharr.key. See docs/FAILOVER.md.",
             },
             {
+                "id": "reserve_wait_s",
+                "label": "Extra startup wait (seconds)",
+                "type": "select",
+                "default": self.reserve_wait_default,
+                "options": [{"value": value, "label": label}
+                            for value, label in self.reserve_wait_options.items()],
+                "description": "With automatic failover enabled, allow this much extra time to build the "
+                               "reserve on a fresh tune. Off keeps the normal prefill and 30-second target. "
+                               "Run Generate Stream Profile to apply changes.",
+            },
+            {
                 "id": "next_steps",
                 "label": "After you click Generate",
                 "type": "info",
@@ -97,8 +111,9 @@ class Plugin:
                                "Stream Profiles. 2) If you ticked 'Set as default' "
                                "above, every channel uses it automatically; otherwise assign "
                                "it per-channel under Channels → Edit. 3) Tune a channel in "
-                               "your client and tail /data/reservoarr_failover/logs/delaybuf.log — you "
-                               "should see 'cushion=NNs(pcr)' climb to ~30s within ~60s. "
+                               "your client and check /data/reservoarr_failover/logs/delaybuf.log for "
+                               "the initial fill and current reserve. The amount of video available "
+                               "depends on how quickly the provider delivers it. "
                                "Full walkthrough + troubleshooting at the GitHub link below.",
             },
             {
@@ -300,7 +315,16 @@ class Plugin:
             "is_active": True,
             "locked": False,
         }
+        wait = None
         if self.settings.get("automatic_failover") is True:
+            # Dispatcharr's select returns strings. Older settings lack this key.
+            # Only emit a fixed choice into the command, including explicit zero.
+            wait = self.settings.get("reserve_wait_s", self.reserve_wait_default)
+            if type(wait) in (int, float):
+                wait = next((value for value in self.reserve_wait_options if float(value) == wait), None)
+            if not isinstance(wait, str) or wait not in self.reserve_wait_options:
+                return {"status": "error",
+                        "message": "Choose an Extra startup wait from Off to 2 seconds, then generate again."}
             key = Path(self.dst_dir) / "dispatcharr.key"
             try:
                 mode = key.stat().st_mode
@@ -312,6 +336,7 @@ class Plugin:
                         "message": f"Automatic failover needs a readable, private API key file at {key} (mode 600)."}
             defaults["parameters"] = ("RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} "
                                       + "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key "
+                                      + f"RESV_RESERVE_WAIT_S={wait} "
                                       + defaults["parameters"])
         if existing:
             if existing.locked:
@@ -328,6 +353,8 @@ class Plugin:
             verb = "Created"
 
         msg = f"{verb} '{name}' profile (command={profile.command})"
+        if wait is not None:
+            msg += f". Extra startup wait is {self.reserve_wait_options[wait].lower()}"
 
         if self.settings.get("set_as_default"):
             try:

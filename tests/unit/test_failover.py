@@ -338,6 +338,15 @@ def trickle(resv, stream, case, monkeypatch):
     return up, api, state
 
 
+def test_no_extra_startup_wait_by_default(resv, stream, trickle):
+    up, _, _ = trickle
+    stream.upstream = up
+    up.stop.wait = Mock()
+    assert resv.RESERVE_WAIT_S == 0
+    stream.build_reserve()
+    up.stop.wait.assert_not_called()
+
+
 @pytest.mark.parametrize(("front", "rate", "expected"), [
     (20, 1.0, 1.5), (0, 0, 1.5), (35, 1.0, 0), (34, 2, 0.5),
 ])
@@ -346,6 +355,7 @@ def test_initial_reserve_is_bounded_and_accounts_for_headstart(resv, stream, tri
     up, api, _ = trickle
     stream.upstream = up
     now = 0.0
+    monkeypatch.setattr(resv, "RESERVE_WAIT_S", 1.5)
     stream.parser.cum_pcr = front
     monkeypatch.setattr(resv.time, "monotonic", lambda: now)
 
@@ -363,7 +373,8 @@ def test_initial_reserve_is_bounded_and_accounts_for_headstart(resv, stream, tri
 
 
 @pytest.mark.parametrize("reason", ["stop", "full", "changed", "manual", "detached"])
-def test_initial_fill_never_holds_a_stopped_or_replaced_source(stream, trickle, reason):
+def test_initial_fill_never_holds_a_stopped_or_replaced_source(resv, stream, trickle, reason, monkeypatch):
+    monkeypatch.setattr(resv, "RESERVE_WAIT_S", 1.5)
     up, _, _ = trickle
     stream.upstream = up
     if reason == "stop":

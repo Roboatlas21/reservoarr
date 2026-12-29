@@ -9,7 +9,8 @@ The generated **Reservoarr Failover** profile uses a 30-second buffer target, a 
 stereo AAC and audio gap filling. Enable **Automatic stream failover** before generating the profile
 to switch between sources. The worker watches incoming media while the reserve plays.
 Dispatcharr's Advanced Stream Analysis provides a secondary warning when available.
-The worker spends up to 1.5 extra seconds filling the initial reserve. It uses measured handoff times
+Set **Extra startup wait (seconds)** to Off (default) or 0.5–2 seconds, then save and generate the profile.
+Off keeps the normal prefill and the 30-second target. The worker uses measured handoff times
 to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
 and must sustain delivery for at least 12 seconds before it becomes the first choice for the next tune.
 See the [failover setup and limits](docs/FAILOVER.md).

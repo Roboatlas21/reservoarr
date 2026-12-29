@@ -192,7 +192,7 @@ FAILOVER = os.getenv("RESV_FAILOVER") == "1"
 FAILOVER_MIN_S = env_num("RESV_FAILOVER_MIN_S", 12.0, above=True)
 FAILOVER_RESERVE_S = env_num("RESV_FAILOVER_RESERVE_S", 10.0, above=True)
 FAILOVER_OPEN_S = env_num("RESV_FAILOVER_OPEN_S", 8.0, above=True)
-RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 1.5))        # extra wait after normal prefill
+RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 0.0))        # extra wait after normal prefill
 PROMOTE_S = env_num("RESV_PROMOTE_S", 12.0, above=True)               # sustained delivery before saving order
 GIVEUP_TRIES = env_num("RESV_GIVEUP_TRIES", 0, int)                   # exit after N no-data upstream tries so Dispatcharr fails over; 0=retry forever
 DRY_EXIT_S = env_num("RESV_DRY_EXIT_S", 5.0)                          # reservoir empty and no byte for this long: exit so Dispatcharr acts; 0=off
@@ -3712,7 +3712,7 @@ def serve_channel(listener, channel):
     os.dup2(writer, 1)
     os.close(writer)
     log(f"failover: worker {os.getpid()} serving channel {channel} stream={rotation.current} "
-        f"target={TARGET_S:g}s floor={FLOOR:g}x headstart={HEADSTART_S:g}s "
+        f"target={TARGET_S:g}s extra_wait={RESERVE_WAIT_S:g}s floor={FLOOR:g}x headstart={HEADSTART_S:g}s "
         f"loss_limit={FAILOVER_MIN_S:g}s low_reserve={FAILOVER_RESERVE_S:g}s")
     threading.Thread(target=relay_bridges, args=(listener, link, reader, stream, rotation), daemon=True).start()
     try:

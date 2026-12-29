@@ -381,12 +381,47 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
     ]
     assert shlex.split(profile.parameters) == [
         "RESV_FAILOVER=1", "RESV_CHANNEL_ID={channelId}",
-        "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", *expected,
+        "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", "RESV_RESERVE_WAIT_S=0", *expected,
     ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
     assert box.profiles == [profile]
     assert profile.command == "/usr/bin/env"
     assert shlex.split(profile.parameters) == expected
+
+
+def test_extra_startup_wait_regenerates_only_the_requested_option(box):
+    plugin = box.load()
+    field, = (f for f in plugin.fields if f["id"] == "reserve_wait_s")
+    assert field["type"] == "select" and field["default"] == "0"
+    values = [o["value"] for o in field["options"]]
+    assert values == ["0", "0.5", "1", "1.5", "2"]
+    key = box.dir / "dispatcharr.key"
+    key.write_text("test-value")
+    key.chmod(0o600)
+    run(plugin, "generate_profile", automatic_failover=True)
+    profile, = box.profiles
+    default = profile.parameters
+    assert "RESV_RESERVE_WAIT_S=0 " in default
+    for value in [*values, 0, 1.5, 2.0, 0.0]:
+        result = run(plugin, "generate_profile", automatic_failover=True, reserve_wait_s=value)
+        expected = f"RESV_RESERVE_WAIT_S={float(value):g} "
+        assert profile.parameters == default.replace("RESV_RESERVE_WAIT_S=0 ", expected)
+        assert box.profiles == [profile]
+        if float(value) == 0:
+            assert "startup wait is off" in result["message"]
+    run(plugin, "generate_profile", automatic_failover=False, reserve_wait_s="1")
+    assert "RESV_RESERVE_WAIT_S=" not in profile.parameters
+
+
+@pytest.mark.parametrize("value", [None, False, "", "0 RESV_TARGET_S=1", "x", "-1", 0.3, 2.1, [], {}])
+def test_invalid_startup_wait_preserves_existing_profile(box, value):
+    plugin = box.load()
+    run(plugin, "generate_profile")
+    profile, = box.profiles
+    original = profile.parameters
+    with pytest.raises(RuntimeError, match="Extra startup wait"):
+        run(plugin, "generate_profile", automatic_failover=True, reserve_wait_s=value)
+    assert profile.parameters == original
 
 
 @pytest.mark.parametrize("command,parameters", [
