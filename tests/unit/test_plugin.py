@@ -375,7 +375,7 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
     assert profile.command == "/usr/bin/env"
     assert "test-value" not in profile.parameters
     expected = [
-        "RESV_TARGET_S=30", "RESV_DRY_EXIT_S=12", "RESV_AUDIO_CODEC=aac",
+        "RESV_TARGET_S=60", "RESV_DRY_EXIT_S=12", "RESV_AUDIO_CODEC=aac",
         "RESV_AUDIO_FILL_GAPS=1", "RESV_LOG_DIR=/data/reservoarr_failover/logs",
         str(box.script), "{streamUrl}", "{userAgent}",
     ]
@@ -387,6 +387,38 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
     assert box.profiles == [profile]
     assert profile.command == "/usr/bin/env"
     assert shlex.split(profile.parameters) == expected
+
+
+@pytest.mark.parametrize("failover", [True, False])
+def test_buffer_target_default_and_regeneration(box, failover):
+    plugin = box.load()
+    field, = (f for f in plugin.fields if f["id"] == "target_s")
+    assert field["type"] == "number" and field["default"] == 60
+    key = box.dir / "dispatcharr.key"
+    key.write_text("test-value")
+    key.chmod(0o600)
+    settings = dict(automatic_failover=failover, reserve_wait_s="1.5")
+    run(plugin, "generate_profile", **settings)
+    profile, = box.profiles
+    default = profile.parameters
+    assert default.count("RESV_TARGET_S=") == 1 and "RESV_TARGET_S=60 " in default
+    for value in [30, "45", 90.0, 60]:
+        result = run(plugin, "generate_profile", target_s=value, **settings)
+        assert profile.parameters == default.replace("RESV_TARGET_S=60 ", f"RESV_TARGET_S={int(value)} ")
+        assert f"Buffer target is {int(value)}s" in result["message"]
+        assert box.profiles == [profile]
+
+
+@pytest.mark.parametrize("value", [None, True, False, "", 0, -1, 1.5, "NaN", "inf", "60s",
+                                  "30 RESV_FLOOR=0.5", [], {}])
+def test_invalid_buffer_target_preserves_existing_profile(box, value):
+    plugin = box.load()
+    run(plugin, "generate_profile", target_s=30)
+    profile, = box.profiles
+    original = profile.parameters
+    with pytest.raises(RuntimeError, match="Buffer target"):
+        run(plugin, "generate_profile", target_s=value)
+    assert profile.parameters == original
 
 
 def test_extra_startup_wait_regenerates_only_the_requested_option(box):

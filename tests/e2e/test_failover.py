@@ -216,9 +216,10 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         url = f"http://127.0.0.1:{server.server_port}"
+        target = "60" if modern else "30"
         env = dict(os.environ, RESV_FAILOVER="1", RESV_CHANNEL_ID=str(server.server_port),
                    RESV_API_PORT=str(server.server_port), RESV_API_KEY_FILE=str(key),
-                   RESV_LOG_DIR=str(tmp_path), RESV_TARGET_S="30", RESV_DRY_EXIT_S="12")
+                   RESV_LOG_DIR=str(tmp_path), RESV_TARGET_S=target, RESV_DRY_EXIT_S="12")
         if modern and not stop_during_open:
             env.update(RESV_STREAM_INFO="1", RESV_FFMPEG_STATS="1", RESV_START_AT_KEYFRAME="1")
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -274,7 +275,7 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
             assert published > 0 and len(bridges) == 2
             assert log.read_text().count("prefill done") == 1
             trace = log.read_text()
-            assert "target=30s" in trace and "requesting stream 1 -> 2" in trace
+            assert f"target={target}s extra_wait=0s" in trace and "requesting stream 1 -> 2" in trace
             if stop_during_open:
                 assert "usable video stream=2" not in trace
             else:

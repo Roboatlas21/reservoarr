@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 class Plugin:
     name = "Reservoarr Failover"
     version = "6.13.0"
-    description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a 30s buffer target, 12s dry exit, stereo AAC and audio gap filling."
+    description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
 
@@ -43,6 +43,7 @@ class Plugin:
 
     plugin_dir = Path(__file__).resolve().parent
     src_script = plugin_dir / "reservoarr.py"
+    target_default = 60
     reserve_wait_default = "0"
     reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",
                             "1.5": "1.5 seconds", "2": "2 seconds"}
@@ -93,6 +94,15 @@ class Plugin:
                                "/data/reservoarr_failover/dispatcharr.key. See docs/FAILOVER.md.",
             },
             {
+                "id": "target_s",
+                "label": "Buffer target (seconds)",
+                "type": "number",
+                "default": self.target_default,
+                "description": "Enter a positive whole number of seconds to keep in reserve when the provider "
+                               "sends enough video. A larger reserve can increase live delay and memory use. "
+                               "Playback starts without waiting for the target. Save and run Generate Stream Profile.",
+            },
+            {
                 "id": "reserve_wait_s",
                 "label": "Extra startup wait (seconds)",
                 "type": "select",
@@ -100,7 +110,7 @@ class Plugin:
                 "options": [{"value": value, "label": label}
                             for value, label in self.reserve_wait_options.items()],
                 "description": "With automatic failover enabled, allow this much extra time to build the "
-                               "reserve on a fresh tune. Off keeps the normal prefill and 30-second target. "
+                               "reserve on a fresh tune. Off keeps the normal prefill and your buffer target. "
                                "Run Generate Stream Profile to apply changes.",
             },
             {
@@ -120,7 +130,7 @@ class Plugin:
                 "id": "tuning_note",
                 "label": "Tuning",
                 "type": "info",
-                "description": "This build uses a 30s target, 12s dry exit and stereo AAC with gap filling. "
+                "description": "This build uses a 12s dry exit and stereo AAC with gap filling. "
                                "To tune a channel, copy the generated command and all parameters "
                                "to a separate profile. Change only the values you need. For example, "
                                "add RESV_AUDIO_LANG=fra before the script path. "
@@ -297,6 +307,17 @@ class Plugin:
             return {"status": "error",
                     "message": "Profile name must be 1-64 chars, letters/digits/space/.-_ only."}
 
+        # Older settings omit target_s. Only put a validated integer in the command.
+        value = self.settings.get("target_s", self.target_default)
+        try:
+            target = float(value)
+        except (TypeError, ValueError, OverflowError):
+            target = 0.0
+        if isinstance(value, bool) or not target.is_integer() or target <= 0:
+            return {"status": "error",
+                    "message": "Buffer target must be a positive whole number of seconds."}
+        target = int(target)
+
         install_problem = self._ensure_installed()
         if install_problem and not self._script_usable():
             return {"status": "error", "message": install_problem}
@@ -311,7 +332,9 @@ class Plugin:
                 return {"status": "error", "message": "Choose another name. This profile belongs to a different installation."}
         defaults = {
             "command": "/usr/bin/env",
-            "parameters": "RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs " + shlex.quote(self.dst_script) + " {streamUrl} {userAgent}",
+            "parameters": (f"RESV_TARGET_S={target} RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac "
+                           "RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs "
+                           + shlex.quote(self.dst_script) + " {streamUrl} {userAgent}"),
             "is_active": True,
             "locked": False,
         }
@@ -352,7 +375,7 @@ class Plugin:
             profile.save()
             verb = "Created"
 
-        msg = f"{verb} '{name}' profile (command={profile.command})"
+        msg = f"{verb} '{name}' profile (command={profile.command}). Buffer target is {target}s"
         if wait is not None:
             msg += f". Extra startup wait is {self.reserve_wait_options[wait].lower()}"
 

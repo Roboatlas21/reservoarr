@@ -8,15 +8,19 @@ Use a Linux Dispatcharr installation with a local API, the `{channelId}` input p
 
 1. Import the separate Reservoarr Failover ZIP. The packaged profile sets the private key path to `/data/reservoarr_failover/dispatcharr.key`. This development branch keeps the upstream version number. If a script of the same version is already installed, use **Reinstall script** with the package built from this branch.
 2. Store a dedicated Dispatcharr administrator API key as a single line in `/data/reservoarr_failover/dispatcharr.key`. Make the file readable only by the runtime user (mode 600). The worker sends it to the local Dispatcharr HTTP port through the X-API-Key header. Keep it out of profile parameters and logs.
-3. Choose a profile name and enable **Automatic stream failover (experimental)**. Choose **Extra startup wait (seconds)**, save the settings and click **Generate Stream Profile**. Assign the profile to the test channel. Generating a profile replaces previous parameters on a profile of the same name.
+3. Choose a profile name and enable **Automatic stream failover (experimental)**. Review **Buffer target (seconds)** and **Extra startup wait (seconds)**, save the settings and click **Generate Stream Profile**. Assign the profile to the test channel. Generating a profile replaces previous parameters on a profile of the same name.
 4. Check that the channel has ordered, non-stale provider streams. Configure credentials and concurrent connection limits in Dispatcharr. Multiple logins can be used for different channels. The worker never opens a second feed in the background.
 
-**Extra startup wait (seconds)** offers Off (default), 0.5, 1, 1.5 and 2 seconds. Off sets `RESV_RESERVE_WAIT_S=0` and keeps the normal prefill, 30-second target, automatic switching and backup validation. After a change, save and generate the profile again. It takes effect on the next fresh channel session. The option has no effect with automatic failover disabled.
+**Buffer target (seconds)** defaults to 60 and accepts positive whole seconds. It sets `RESV_TARGET_S` with or without automatic failover. The worker takes in video as fast as the provider supplies it, up to the memory limit. Above the target it gradually sends the surplus on to Dispatcharr. Holding more video can increase live delay and RAM use.
 
-For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example retains a 30-second target, a 12-second dry exit, AAC and audio gap filling.
+**Extra startup wait (seconds)** offers Off (default), 0.5, 1, 1.5 and 2 seconds. Off sets `RESV_RESERVE_WAIT_S=0` and keeps the normal prefill without waiting for the target. The option has no effect with automatic failover disabled.
+
+After changing either setting, save and generate the profile again. The change takes effect on the next fresh channel session. On an upgrade, an existing 30-second profile stays at 30 until you regenerate it. Enter 30 before regenerating to keep that value.
+
+For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example uses a 60-second target, a 12-second dry exit, AAC and audio gap filling.
 
 ```text
-RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_LOG_DIR=/data/reservoarr_failover/logs RESV_TARGET_S=30 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
+RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
 ```
 
 | Profile option | Default | Meaning |
@@ -25,6 +29,7 @@ RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_f
 | `RESV_CHANNEL_ID` | unset | Dispatcharr's numeric channel placeholder |
 | `RESV_API_PORT` | 5656 | HTTP port on 127.0.0.1 inside the same container |
 | `RESV_API_KEY_FILE` | /data/reservoarr/dispatcharr.key | Private file containing the key |
+| `RESV_TARGET_S` | 60 in generated profiles, 30 in standalone runs | Seconds of reserve the worker tries to keep |
 | `RESV_FAILOVER_MIN_S` | 12 | Missing seconds of incoming media that trigger a switch even with ample video in reserve. Also used by the low-reserve silence check. |
 | `RESV_FAILOVER_RESERVE_S` | 10 | Start comparing the growing shortfall with the remaining reserve. A slow measured handoff can raise the point at which the worker intervenes. |
 | `RESV_RESERVE_WAIT_S` | 0 | Extra time allowed for the initial reserve, capped at two seconds. Set to zero for no extra wait. |
@@ -66,13 +71,13 @@ The shortfall must still be growing on a second observation. The worker checks t
 
 If the provider clock is unavailable, silence and connection checks still apply. Dispatcharr measures the paced output downstream of the reservoir. When at most two seconds remain locally, two consecutive reports of `state=buffering` and `cushion_remaining=0` can also trigger a switch. Missing reports leave the upstream checks in place.
 
-Dispatcharr retains its own timeout. Slow local requests, startup failures or a failing worker can still let Dispatcharr switch first. The worker leaves external switches alone to preserve manual choices. A 30-second target cannot guarantee that the provider delivered that much video or that a backup will open in time.
+Dispatcharr retains its own timeout. Slow local requests, startup failures or a failing worker can still let Dispatcharr switch first. The worker leaves external switches alone to preserve manual choices. The target cannot guarantee that the provider delivered that much video or that a backup will open in time.
 
 In `delaybuf.log`, look for `upstream shortfall` and the reserve at the decision. `Dispatcharr reports buffering` identifies a downstream trigger. A subsequent `promoted stream` confirms that Dispatcharr accepted the new order.
 
 ## Reading the failover log
 
-The worker line records the initial stream, reserve target, pacing floor, head start and thresholds. At the defaults playback starts after a short prefill. The worker releases about five seconds of video promptly, then feeds the player at least one second of video per second. If the initial burst leaves 16 seconds in reserve and the provider keeps up exactly, the reserve stays near 16 seconds. Reaching the 30-second target would require another 14 seconds of surplus video.
+The worker line records the initial stream, reserve target, pacing floor, head start and thresholds. At the defaults playback starts after a short prefill. The worker releases about five seconds of video promptly, then feeds the player at least one second of video per second. If the initial burst leaves 16 seconds in reserve and the provider keeps up exactly, the reserve stays near 16 seconds. Reaching the 60-second target would require another 44 seconds of surplus video.
 
 `failover: sample` records the decisions from the existing half-second watcher. It logs more frequently at startup, when the reserve runs low and during a handoff. Steady feeds normally get one sample every 15 seconds. The log uses the same local API checks as the switcher.
 

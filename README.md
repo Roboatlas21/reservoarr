@@ -5,12 +5,14 @@ Run `python3 tools/build_zip.py` from the checkout, then import the resulting
 `reservoarr_failover-<version>.zip` in Dispatcharr. GitHub's **Download ZIP** contains the source tree.
 The plugin importer needs the ZIP created by the build script.
 
-The generated **Reservoarr Failover** profile uses a 30-second buffer target, a 12-second dry exit,
-stereo AAC and audio gap filling. Enable **Automatic stream failover** before generating the profile
+The generated **Reservoarr Failover** profile defaults to a 60-second buffer target, a 12-second dry exit,
+stereo AAC and audio gap filling. Set **Buffer target (seconds)** to any positive whole number.
+The worker keeps surplus video when the provider sends it. A larger reserve can increase live delay and RAM use.
+Enable **Automatic stream failover** before generating the profile
 to switch between sources. The worker watches incoming media while the reserve plays.
 Dispatcharr's Advanced Stream Analysis provides a secondary warning when available.
 Set **Extra startup wait (seconds)** to Off (default) or 0.5–2 seconds, then save and generate the profile.
-Off keeps the normal prefill and the 30-second target. The worker uses measured handoff times
+Off keeps the normal prefill without waiting for the buffer target. The worker uses measured handoff times
 to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
 and must sustain delivery for at least 12 seconds before it becomes the first choice for the next tune.
 See the [failover setup and limits](docs/FAILOVER.md).
@@ -22,6 +24,9 @@ Manual ZIP installs require manual updates. Import a new build to update this pl
 Any saved changes to channel stream order remain in Dispatcharr.
 
 ## Upstream Reservoarr documentation
+
+The examples below describe the standalone script with its 30-second default.
+This fork's plugin writes your chosen target into the profile and defaults to 60 seconds.
 
 [![ci](https://github.com/brko7/reservoarr/actions/workflows/ci.yml/badge.svg)](https://github.com/brko7/reservoarr/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/brko7/reservoarr?display_name=tag&sort=semver)](https://github.com/brko7/reservoarr/releases/latest)

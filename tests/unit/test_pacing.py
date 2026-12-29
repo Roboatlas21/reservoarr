@@ -50,6 +50,14 @@ def test_at_target_factor_is_one(pacing_factor):
     assert pacing_factor(30, 30, in_grace=False) == 1.0
 
 
+def test_plugin_target_keeps_surplus_at_realtime(tmp_path):
+    resv = load(tmp_path, RESV_TARGET_S="60")
+    for elapsed in (IN_GRACE, AFTER_GRACE):
+        assert resv.release_factor(36, elapsed) == 1.0
+        assert resv.release_factor(60, elapsed) == 1.0
+        assert resv.release_factor(72, elapsed) == pytest.approx(1.06)
+
+
 def test_above_target_speeds_up(pacing_factor):
     # cushion 45, target 30 -> err=0.5 -> 1 + 0.15 = 1.15 (hits ceiling)
     assert pacing_factor(45, 30, in_grace=False) == 1.15
