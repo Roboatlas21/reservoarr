@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.20.0"
+    version = "6.21.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -99,6 +99,14 @@ class Plugin:
          "Cap both the allowance for burst timing and the estimated loss at qualifying refills in the comparison."),
         ("promote_shadow_factor", "Log-only burst tolerance multiplier", 4, range(21),
          "Multiply the estimated slope error by this number, from 0 to 20. Zero uses the minimum allowance."),
+        ("promote_shadow_catchup_s", "Log-only recovery delay (seconds)", 30, range(601),
+         "Wait this long after the first eligible refill before checking for a complete recovery. "
+         "Zero disables the recovery exception. This never delays actual promotion."),
+        ("promote_shadow_gain_ms", "Log-only reserve recovery (milliseconds)", 250, range(1, 30001),
+         "Minimum gain between the previous two minutes and the latest two minutes. Both minutes must hold or improve."),
+        ("promote_shadow_peaks", "Log-only recovery peaks per minute", 4, range(1, 61),
+         "Require this many completed input peaks in each of the last five minutes at both readings. "
+         "Recovery needs at least 300 seconds of log-only history."),
         ("startup_window_s", "Initial startup protection window (seconds)", 10, range(31),
          "Allow a slow first burst to recover during the first 0 to 30 seconds of a tune. "
          "Only a slowdown deferred in this window can get extra time. Zero disables startup protection."),

@@ -218,6 +218,9 @@ PROMOTE_SHADOW_S = min(1800, env_num("RESV_PROMOTE_SHADOW_S", 600, int))
 PROMOTE_SHADOW_MAX_MS = min(30000, env_num("RESV_PROMOTE_SHADOW_MAX_MS", 50, int))
 PROMOTE_SHADOW_MIN_MS = min(PROMOTE_SHADOW_MAX_MS, env_num("RESV_PROMOTE_SHADOW_MIN_MS", 10, int))
 PROMOTE_SHADOW_FACTOR = min(20, env_num("RESV_PROMOTE_SHADOW_FACTOR", 4, int))
+PROMOTE_SHADOW_CATCHUP_S = min(600, env_num("RESV_PROMOTE_SHADOW_CATCHUP_S", 30, int))
+PROMOTE_SHADOW_GAIN_MS = min(30000, env_num("RESV_PROMOTE_SHADOW_GAIN_MS", 250, int, low=1))
+PROMOTE_SHADOW_PEAKS = min(60, env_num("RESV_PROMOTE_SHADOW_PEAKS", 4, int, low=1))
 STARTUP_WINDOW_S = min(30, env_num("RESV_STARTUP_WINDOW_S", 10, int))
 STARTUP_RECOVERY_S = min(4, env_num("RESV_STARTUP_RECOVERY_S", 3, int))
 STARTUP_ADAPTIVE_S = min(30, env_num("RESV_STARTUP_ADAPTIVE_S", 20, int))
@@ -3181,18 +3184,39 @@ class ReserveTrend:
 
     def estimate(self):
         # The partial burst can still grow. Refit only when the completed set changes.
-        n = len(self.peaks)
-        if n < 3:
+        if len(self.peaks) < 3:
             return None
         if self.fit is None:
-            x = sum(t for t, _ in self.peaks) / n
-            y = sum(r for _, r in self.peaks) / n
-            xx = sum((t - x) ** 2 for t, _ in self.peaks)
-            slope = sum((t - x) * (r - y) for t, r in self.peaks) / xx
-            residual = sum((r - y - slope * (t - x)) ** 2 for t, r in self.peaks)
-            error = 30000 * math.sqrt(residual / ((n - 2) * xx))
-            self.fit = -30000 * slope, error
+            self.fit = self.regression(self.peaks)
         return self.fit
+
+    @staticmethod
+    def regression(peaks):
+        n = len(peaks)
+        x = sum(t for t, _ in peaks) / n
+        y = sum(r for _, r in peaks) / n
+        xx = sum((t - x) ** 2 for t, _ in peaks)
+        slope = sum((t - x) * (r - y) for t, r in peaks) / xx
+        residual = sum((r - y - slope * (t - x)) ** 2 for t, r in peaks)
+        error = 30000 * math.sqrt(residual / ((n - 2) * xx))
+        return -30000 * slope, error
+
+    def recovery_window(self, now):
+        """Weight each minute equally. Exclude the pending group and the 300s boundary."""
+        recent = []
+        counts, sums = [0] * 5, [0.0] * 5
+        for t, reserve in reversed(self.peaks):
+            minute = int((now - t) // 60)
+            if minute >= 5:
+                break
+            counts[minute] += 1
+            sums[minute] += reserve
+            recent.append((t, reserve))
+        if min(counts) < PROMOTE_SHADOW_PEAKS:
+            return None
+        a, b, c, d, _ = (total / n for total, n in zip(sums, counts, strict=True))
+        loss, _ = self.regression(recent)
+        return loss, 500 * ((a - c) + (b - d)), 1000 * min(a - c, b - d)
 
 
 class BackupHealth:
@@ -3212,6 +3236,7 @@ class BackupHealth:
 
     def reset(self, now, parser):
         self.trend = ReserveTrend() if PROMOTE_SHADOW_S else None
+        self.catchup_reserve = None
         self.ready_reported = set()
         self.start = self.recovered = self.group = self.progress = now
         self.gap_held = False
@@ -3240,6 +3265,34 @@ class BackupHealth:
         slope = sum((t - mean) * (s - base) for t, s in self.reserves) / variance
         return max(0.0, -30000 * slope)
 
+    def shadow_recovery(self, now, normal, long_ok):
+        """Only the first eligible reading can anchor a later log-only recovery."""
+        if not PROMOTE_SHADOW_CATCHUP_S or PROMOTE_SHADOW_S < 300 or now - self.start < 300:
+            return False, "disabled" if not PROMOTE_SHADOW_CATCHUP_S else "history"
+        if not normal or self.reserve < PROMOTE_STABLE_RESERVE_S or now - self.last_low <= 60:
+            return False, "route-or-reserve"
+        if self.shadow_since is None:
+            if self.trend.recovery_window(now) is None:
+                return False, "coverage"
+            self.catchup_reserve = self.reserve
+            return False, "first"
+        if self.catchup_reserve is None:
+            return False, "no-anchor"
+        if not long_ok:
+            return False, "input-trend"
+        if now - self.shadow_since < PROMOTE_SHADOW_CATCHUP_S:
+            return False, "spacing"
+        if self.deficit > 0 or self.reserve < self.catchup_reserve:
+            return False, "not-caught-up"
+        window = self.trend.recovery_window(now)
+        if window is None:
+            return False, "coverage"
+        loss, gain, weaker = window
+        ok = loss <= 1e-6 and weaker >= -1e-6 and gain >= PROMOTE_SHADOW_GAIN_MS - 1e-6
+        return ok, (f"{'passed' if ok else 'insufficient'} loss_5m_ms_30s={loss:.2f} "
+                    f"gain_ms={gain:.2f} weaker_gain_ms={weaker:.2f} "
+                    f"first_reserve={self.catchup_reserve:.2f}s")
+
     def shadow_ready(self, now):
         """Called only at real eligibility. Never authorize or delay a priority write."""
         if self.trend is None:
@@ -3256,8 +3309,15 @@ class BackupHealth:
                 reason = "refill-trend"
             else:
                 reason = "input-trend" if loss > limit + 1e-6 else "within-limit"
-        ready = reason == "within-limit"
-        route = "caught-up" if self.deficit <= PROMOTE_DEFICIT_MS / 1000 + 1e-6 else "stable-refills"
+        normal = self.deficit <= PROMOTE_DEFICIT_MS / 1000 + 1e-6
+        if fit is not None and (reason == "refill-trend" or
+                                (reason == "input-trend" and self.shadow_since is None)):
+            recovered, evidence = self.shadow_recovery(now, normal, loss <= limit + 1e-6)
+            detail += f" recovery={evidence}"
+            if recovered:
+                reason = "reserve-rebuilt"
+        ready = reason in ("within-limit", "reserve-rebuilt")
+        route = "caught-up" if normal else "stable-refills"
         if self.shadow_since is None:
             self.shadow_since = now
         if self.shadow_result != (route, ready) or now - self.last_shadow >= 30:
@@ -3347,8 +3407,6 @@ class BackupHealth:
             peaks.pop()
         peaks.append((now, lead))
         self.recent_deficit = peaks[0][1] - lead
-        if reserve is None or reserve < PROMOTE_STABLE_FLOOR_S:
-            self.last_low = now
         if self.stable_times and now - self.stable_times[0] > PROMOTE_STABLE_MAX_S:
             while self.stable_times and now - self.stable_times[0] > PROMOTE_STABLE_MAX_S:
                 self.stable_times.popleft()
@@ -3395,6 +3453,9 @@ class BackupHealth:
             self.reserves.popleft()
         self.reserve = reserve
         self.deficit = max(0.0, self.peaks[0][1] - lead)
+        # The shadow floor applies even with the stable-refill path disabled.
+        if reserve is None or reserve < PROMOTE_STABLE_FLOOR_S:
+            self.last_low = now
         if self.trend is not None and elapsed >= 1:
             self.trend.sample(now, reserve)
         if PROMOTE_STABLE_DEFICIT_MS > PROMOTE_DEFICIT_MS:
@@ -4058,7 +4119,9 @@ class SwitchingUpstream(Upstream):
                     f"stable_trend_ms={PROMOTE_STABLE_TREND_MS} "
                     f"stable_spacing={PROMOTE_STABLE_MIN_S}-{PROMOTE_STABLE_MAX_S}s "
                     f"shadow_window={PROMOTE_SHADOW_S}s shadow_range_ms={PROMOTE_SHADOW_MIN_MS}-{PROMOTE_SHADOW_MAX_MS} "
-                    f"shadow_factor={PROMOTE_SHADOW_FACTOR}", stderr=False)
+                    f"shadow_factor={PROMOTE_SHADOW_FACTOR} shadow_catchup={PROMOTE_SHADOW_CATCHUP_S}s "
+                    f"shadow_gain_ms={PROMOTE_SHADOW_GAIN_MS} shadow_peaks_per_minute={PROMOTE_SHADOW_PEAKS}",
+                    stderr=False)
         else:
             super().pass_on(data)
             if self.candidate is not None or self.trend_followup is not None:

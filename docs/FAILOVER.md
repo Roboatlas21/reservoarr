@@ -55,6 +55,9 @@ Two switches control the analysis cost when automatic failover is enabled. Both 
 | Log-only minimum loss allowance (ms per 30 seconds) | 10 | `RESV_PROMOTE_SHADOW_MIN_MS` | Lower bound for timing variation, from zero to the maximum allowance. |
 | Log-only maximum loss allowance (ms per 30 seconds) | 50 | `RESV_PROMOTE_SHADOW_MAX_MS` | Cap both the allowance for timing variation and the loss at qualifying refills, from 0 to 30000 ms. |
 | Log-only burst tolerance multiplier | 4 | `RESV_PROMOTE_SHADOW_FACTOR` | Multiply the slope error by 0 to 20. Zero uses the minimum allowance. |
+| Log-only recovery delay (seconds) | 30 | `RESV_PROMOTE_SHADOW_CATCHUP_S` | Wait 1 to 600 seconds after the first eligible reading. Zero disables only the recovery exception. |
+| Log-only reserve recovery (milliseconds) | 250 | `RESV_PROMOTE_SHADOW_GAIN_MS` | Require a gain of 1 to 30000 ms between two consecutive two-minute averages. |
+| Log-only recovery peaks per minute | 4 | `RESV_PROMOTE_SHADOW_PEAKS` | Require 1 to 60 completed peaks in each of the last five minutes at both readings. |
 | Initial startup protection window (seconds) | 10 | `RESV_STARTUP_WINDOW_S` | First 0 to 30 seconds of a fresh tune. Protection ends early at five seconds of usable reserve. |
 | Startup recovery allowance (seconds) | 3 | `RESV_STARTUP_RECOVERY_S` | Allow 0 to 4 seconds for the first confirmed slowdown to recover within the window. Zero in either initial field disables protection. |
 | Adaptive startup limit from tune (seconds) | 20 | `RESV_STARTUP_ADAPTIVE_S` | Absolute end of an extension, measured from the first connection attempt. Choose 0 to 30 seconds. Zero disables extensions. |
@@ -223,6 +226,17 @@ The worker ignores the first second of startup and takes the highest usable rese
 `loss_ms_30s` gives the estimated loss in milliseconds per 30 seconds. Negative values mean the reserve grew. The allowance (`limit_ms`) is the slope's estimated standard error (`error_ms`) times the multiplier, bounded by the configured minimum and maximum. This is an empirical allowance for noisy bursts. The existing limits, including the stricter rule for two stable refills, still apply independently.
 
 If the current decision completes while the comparison would hold, the worker continues observing that response. A later `would=promote` reports the elapsed time from the first eligible reading in `extra_wait`. Repeated decisions on the same path are logged at most once every 30 seconds. Another response starts with fresh evidence. If the feed closes first, the log cannot tell how long recovery would have taken.
+
+#### When a bursty feed catches up
+
+A stream can refill higher during its weaker bursts while its strongest refills still suggest a decline. The worker logs `would=promote reason=reserve-rebuilt` when it can confirm recovery. This exception applies only to the comparison's refill limit. The longer trend across all completed peaks must still pass.
+
+- The first eligible reading and a later one must both qualify on the normal delivery path, at least 30 seconds apart by default. Each needs five minutes of peak history and at least four completed peaks in every minute. A reset invalidates the first reading.
+- Both readings require the configured stable reserve (15 seconds by default). In the minute before each reading, the reserve must always be known and stay at or above the configured floor (10 seconds by default).
+- At the later reading, delivery must be fully caught up with zero deficit. The reserve must equal or exceed `first_reserve` and the five-minute trend must be flat or growing (`loss_5m_ms_30s` at or below zero).
+- The worker averages completed peaks in each minute, then compares the latest two minutes with the preceding two. The average improvement (`gain_ms`) must reach 250 ms by default. Neither minute can be lower than its counterpart two minutes earlier (`weaker_gain_ms` at or above zero).
+
+A log entry with `recovery=first` records the starting point. `recovery=coverage` means at least one minute lacked enough peaks. A history setting below 300 seconds prevents this exception. The comparison still reports ordinary trend results when enabled.
 
 ## Limits and validation
 

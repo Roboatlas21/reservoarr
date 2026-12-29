@@ -512,3 +512,100 @@ def test_shadow_off_or_insufficient_history(resv, parser, monkeypatch):
             assert not any("promotion shadow" in m for m in logs)
         else:
             assert "would=hold reason=history" in logs[-1]
+
+
+def recovery_peaks(check, now, levels=(20, 20, 20, 20.25, 20.25)):
+    # Four completed peaks per minute, oldest minute first.
+    check.trend.peaks.clear()
+    check.trend.fit = None
+    for i, reserve in enumerate(levels):
+        for offset in (5, 20, 35, 50):
+            check.trend.peaks.append((now - 300 + i * 60 + offset, reserve))
+
+
+@pytest.fixture
+def rebuild(check):
+    check.reserves.extend([(50, 21), (290, 20)])
+    check.reserve = 20
+    check.deficit = .25
+    recovery_peaks(check, 300)
+    return check
+
+
+@pytest.mark.parametrize(("delay", "gain", "count", "accepted"), [
+    (30, 250, 4, True), (0, 250, 4, False), (31, 250, 4, False),
+    (30, 251, 4, False), (30, 250, 5, False),
+])
+def test_rebuild_thresholds(resv, rebuild, delay, gain, count, accepted):
+    resv.PROMOTE_SHADOW_CATCHUP_S = delay
+    resv.PROMOTE_SHADOW_GAIN_MS = gain
+    resv.PROMOTE_SHADOW_PEAKS = count
+    assert not rebuild.shadow_ready(300)
+    recovery_peaks(rebuild, 330)
+    rebuild.deficit = 0
+    assert rebuild.shadow_ready(330) == accepted
+
+
+@pytest.mark.parametrize(("reserve", "deficit", "last_low"), [
+    (19.99, 0, 0), (20, .001, 0), (20, .6, 0), (20, 0, 270),
+])
+def test_rebuild_requires_caught_up_and_full_reserve(rebuild, reserve, deficit, last_low):
+    assert not rebuild.shadow_ready(300)
+    recovery_peaks(rebuild, 330)
+    rebuild.reserve, rebuild.deficit, rebuild.last_low = reserve, deficit, last_low
+    assert not rebuild.shadow_ready(330)
+
+
+@pytest.mark.parametrize("cause", ["stable-refills", "low", "sparse", "short", "reset"])
+def test_rebuild_cannot_replace_first_reading(resv, rebuild, parser, cause):
+    if cause == "stable-refills":
+        rebuild.deficit = .6
+    elif cause == "low":
+        rebuild.reserve = 14.99
+    elif cause == "sparse":
+        rebuild.trend.peaks.popleft()
+    elif cause == "short":
+        resv.PROMOTE_SHADOW_S = 299
+    assert not rebuild.shadow_ready(300)
+    if cause == "reset":
+        rebuild.reset(301, parser)
+        rebuild.reserves.extend([(500, 21), (600, 20)])
+    resv.PROMOTE_SHADOW_S = 600
+    rebuild.reserve, rebuild.deficit = 20, 0
+    for now in (610, 640):
+        recovery_peaks(rebuild, now)
+        assert not rebuild.shadow_ready(now)
+        assert rebuild.catchup_reserve is None
+
+
+@pytest.mark.parametrize("reserve", [None, 9.99])
+def test_rebuild_tracks_floor_even_without_stable_refills(resv, check, parser, reserve):
+    resv.PROMOTE_STABLE_DEFICIT_MS = 0
+    send(check, parser, 6, reserve=reserve)
+    assert check.last_low == 6
+
+
+def test_rebuild_ignores_pending_burst_and_expired_peak(rebuild):
+    assert not rebuild.shadow_ready(300)
+    rebuild.deficit = 0
+    recovery_peaks(rebuild, 330, (20, 20, 20, 21, 19.99))
+    rebuild.trend.pending = (330, 22)
+    loss, gain, weaker = rebuild.trend.recovery_window(330)
+    assert loss < 0 and gain > 250 and weaker == pytest.approx(-10)
+    assert not rebuild.shadow_ready(330)
+    rebuild.trend.peaks.popleft()
+    rebuild.trend.peaks.appendleft((30, 20))
+    assert rebuild.trend.recovery_window(330) is None
+
+
+def test_rebuild_keeps_both_trend_checks(rebuild):
+    assert not rebuild.shadow_ready(300)
+    rebuild.deficit = 0
+    recovery_peaks(rebuild, 330, (20.5, 20, 20, 20.25, 20.25))
+    loss, gain, weaker = rebuild.trend.recovery_window(330)
+    assert 0 < loss < 50 and gain == weaker == 250
+    assert not rebuild.shadow_ready(330)
+    recovery_peaks(rebuild, 330)
+    rebuild.trend.peaks.appendleft((10, 25))
+    assert rebuild.trend.estimate()[0] > 50
+    assert not rebuild.shadow_ready(330)

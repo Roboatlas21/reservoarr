@@ -2,6 +2,11 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.21.0] — 2026-12-29
+
+- Log when a backup catches up completely and rebuilds its reserve despite a declining trend in the selected refills. The longer input trend must still pass.
+- Add settings for the comparison delay, required gain and minimum peak coverage. Playback and actual promotion decisions stay unchanged.
+
 ## [6.20.0] — 2026-12-29
 
 - Log how a stricter reserve trend would affect both backup promotion paths. Playback, eligibility and priority writes follow the existing rules.

@@ -497,6 +497,47 @@ def test_shadow_followup_explains_recovered_reserve_while_delivery_is_behind(cas
     api.save.assert_called_once_with([2, 3, 1])
 
 
+def test_shadow_rebuild_after_bursts_never_writes_twice(case, resv, monkeypatch):
+    rotation, upstream, api, _ = case
+    assert rotation.advance(upstream)
+    resv.PROMOTE_S = 300
+    up = resv.Stream(upstream.url, upstream.ua, rotation=rotation).upstream
+    up.response = Mock()
+    up.promotion_allowed = Mock(return_value=True)
+    up.parser.video.last = 0
+    up.candidate = resv.BackupHealth(0, up.parser, rotation.current)
+    logs = []
+    monkeypatch.setattr(resv, "log", lambda m, **kw: logs.append(m))
+
+    def refill(now, reserve):
+        up.parser.cum_pcr = now + reserve
+        up.parser.video.last = round(up.parser.cum_pcr * 90000)
+        up.released_s = now
+        up.check_promotion(now)
+
+    # The spike keeps delivery behind until 366s. The troughs recover
+    # earlier than the highs, so the selected refills still look worse.
+    for now in range(6, 60, 6):
+        refill(now, 20)
+    refill(60, 22)
+    for now in range(66, 246, 6):
+        refill(now, 17.75 if now % 12 else 20.875)
+    for now in range(246, 366, 6):
+        refill(now, 19.5 if now % 12 else 20.125)
+    api.save.assert_not_called()
+    for now in range(366, 396, 6):
+        refill(now, 20.5)
+        api.save.assert_called_once_with([2, 3, 1])
+        assert up.candidate is None and up.trend_followup is not None
+    assert any("would=hold reason=refill-trend" in m and "recovery=first" in m for m in logs)
+
+    refill(396, 20.875)
+    assert up.trend_followup is None
+    assert "would=promote reason=reserve-rebuilt" in logs[-1] and "extra_wait=30.00s" in logs[-1]
+    assert "deficit_ms=0.0" in logs[-1] and "first_reserve=20.50s" in logs[-1]
+    api.save.assert_called_once_with([2, 3, 1])
+
+
 def test_promotion_backoff_resets_on_new_source(case, resv, monkeypatch):
     rotation, upstream, api, state = case
     assert rotation.advance(upstream)
