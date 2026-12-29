@@ -2,6 +2,11 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.15.0] — 2026-12-29
+
+- Backup promotion now checks repeated refills, elapsed time, the delivery deficit and successive declines in refill peaks. Normal gaps between batches can recover. A single startup burst cannot qualify a stream.
+- Added six promotion controls and decision logs with reasons and measurements. The new checks run while the replacement plays. They add no startup wait and leave the switching triggers unchanged.
+
 ## [6.14.1] — 2026-12-28
 
 - Removed the provider-specific clip signature. Independent audio and video switches control the ongoing cost of checking content. When both are on, a switch requires a black or frozen picture together with silence.

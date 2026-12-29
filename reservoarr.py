@@ -193,7 +193,12 @@ FAILOVER_MIN_S = env_num("RESV_FAILOVER_MIN_S", 12.0, above=True)
 FAILOVER_RESERVE_S = env_num("RESV_FAILOVER_RESERVE_S", 10.0, above=True)
 FAILOVER_OPEN_S = env_num("RESV_FAILOVER_OPEN_S", 8.0, above=True)
 RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 0.0))        # extra wait after normal prefill
-PROMOTE_S = env_num("RESV_PROMOTE_S", 12.0, above=True)               # sustained delivery before saving order
+PROMOTE_S = env_num("RESV_PROMOTE_S", 30.0, above=True)
+PROMOTE_REFILLS = env_num("RESV_PROMOTE_REFILLS", 4, int, low=1)
+PROMOTE_GAP_S = env_num("RESV_PROMOTE_GAP_S", 8.0, above=True)
+PROMOTE_RECOVERY_MS = env_num("RESV_PROMOTE_RECOVERY_MS", 2000, int)
+PROMOTE_DEFICIT_MS = min(PROMOTE_RECOVERY_MS, env_num("RESV_PROMOTE_DEFICIT_MS", 300, int))
+PROMOTE_DECLINES = env_num("RESV_PROMOTE_DECLINES", 4, int, low=1)
 # The failover plugin supplies the defaults. Existing hand-written profiles
 # keep their previous behaviour until they explicitly enable each check.
 SILENCE_S = env_num("RESV_SILENCE_S", 0, int)
@@ -2962,6 +2967,8 @@ class Rotation:
             state = self.api.status()
             if (not self.matches(state, self.current) or state.get("state") != "active" or not state.get("client_count")
                     or self.detached.is_set() or self.external):
+                log(f"failover: promotion skipped stream={self.current} reason=session-changed-or-inactive",
+                    stderr=False)
                 return
             # A busy profile may have been skipped. Keep it ahead of failed
             # sources, but make the verified winner first on the next tune.
@@ -3079,36 +3086,112 @@ def loss_threshold(reserve, measured=None):
 
 
 class BackupHealth:
-    """Track delivery after the initial burst. Only the fetcher updates this."""
+    """Observe one replacement response. Only the fetcher updates this."""
 
-    def __init__(self, now, parser):
+    def __init__(self, now, parser, stream_id=None):
+        self.stream_id = stream_id
+        self.last_report = self.last_reset = self.last_ready = -math.inf
         self.reset(now, parser)
 
+    @staticmethod
+    def errors(parser):
+        return (parser.sync_losses, parser.cc_errors, parser.pcr_back, parser.pcr_rejects, parser.pcr_disc)
+
     def reset(self, now, parser):
-        self.start = self.progress = now
+        self.start = self.recovered = self.group = now
         self.pts = self.last_pts = parser.video.last
         self.pcr = self.last_pcr = parser.cum_pcr
-        self.best = now - self.pcr
-        self.errors = (parser.sync_losses, parser.cc_errors, parser.pcr_back)
+        self.counters = self.errors(parser)
+        self.peaks = deque([(now, 0.0)])
+        self.peak = self.prev_peak = self.deficit = self.refill_gap = 0.0
+        self.refills = self.declines = self.prev_declines = 0
+
+    def report(self, now, action, reason):
+        log(f"failover: promotion {action} stream={self.stream_id} reason={reason} "
+            f"age={now - self.start:.2f}s refills={self.refills}/{PROMOTE_REFILLS} "
+            f"gap={now - self.recovered:.2f}s last_refill_gap={self.refill_gap:.2f}s deficit={self.deficit:.3f}s "
+            f"declines={self.declines}/{PROMOTE_DECLINES}", stderr=False)
+
+    def restart(self, now, parser, reason):
+        if now - self.last_reset >= 2:
+            self.report(now, "reset", reason)
+            self.last_reset = now
+        self.reset(now, parser)
+        return False
+
+    def refill(self, now, lead):
+        # Coalesce packet reads into one peak per second at most. For a
+        # continuous feed this counts sustained delivery. For batched input
+        # the first, partially recovered packet is rarely the true peak.
+        gap = now - self.recovered
+        self.recovered = now
+        if now - self.group >= 1:
+            self.refill_gap = gap
+            self.prev_peak, self.prev_declines = self.peak, self.declines
+            self.group, self.peak = now, lead
+            self.refills += 1
+        elif lead <= self.peak:
+            return
+        else:
+            self.peak = lead
+        # Keep only potential maxima, one per group. An unusually early
+        # burst ages out after a full observation window of later evidence.
+        while self.peaks and self.peaks[-1][1] <= self.peak:
+            self.peaks.pop()
+        self.peaks.append((now, self.peak))
+        if self.refills:
+            self.declines = self.prev_declines + 1 if self.peak < self.prev_peak - 1e-6 else 0
 
     def healthy(self, now, parser):
         pcr, pts = parser.cum_pcr, parser.video.last
-        if (pts is None or self.pts is None or now - self.progress > 3.5
-                or self.errors != (parser.sync_losses, parser.cc_errors, parser.pcr_back)):
-            self.reset(now, parser)
-            return False
-        if pcr <= self.last_pcr or pts == self.last_pts:
-            return False
-        self.last_pcr, self.last_pts, self.progress = pcr, pts, now
-        self.best = min(self.best, now - pcr)
-        loss = now - pcr - self.best
-        if loss > 3.5:
-            self.reset(now, parser)
-            return False
         elapsed = now - self.start
+        advanced = pcr - self.pcr
+        # A startup surplus raises the high-water mark. It cannot pay for
+        # later underdelivery. Compare against the peak, never the trough
+        # just before a provider releases its next batch.
+        lead = advanced - elapsed
+        while len(self.peaks) > 1 and now - self.peaks[0][0] > PROMOTE_S:
+            self.peaks.popleft()
+        self.deficit = max(0.0, self.peaks[0][1] - lead)
+        counters = self.errors(parser)
+        if counters != self.counters:
+            names = ("sync-loss", "cc-error", "pcr-back", "pcr-reject", "pcr-discontinuity")
+            reason = next(name for name, old, new in zip(names, self.counters, counters, strict=True) if old != new)
+            return self.restart(now, parser, reason)
+        if pts is None or self.pts is None:
+            return self.restart(now, parser, "missing-video-pts")
+        if now - self.recovered > PROMOTE_GAP_S:
+            return self.restart(now, parser, "recovery-gap")
+        # Ignore duplicate samples and reordered pictures. A stalled clock
+        # cannot refresh the gap timer, even with packets still arriving.
+        if pcr <= self.last_pcr or not 0 < (pts - self.last_pts) % (1 << 33) < (1 << 32):
+            return False
+        self.last_pcr, self.last_pts = pcr, pts
         video = ((pts - self.pts) % (1 << 33)) / 90000
-        return (elapsed >= PROMOTE_S and loss <= 1.0 and pcr - self.pcr >= elapsed * 0.95
-                and elapsed * 0.9 <= video <= pcr - self.pcr + 1.0)
+        if abs(video - advanced) > 1:
+            return self.restart(now, parser, "video-clock-drift")
+        if self.deficit <= PROMOTE_RECOVERY_MS / 1000 + 1e-6:
+            self.refill(now, lead)
+
+        if self.deficit > PROMOTE_DEFICIT_MS / 1000 + 1e-6:
+            reason = "delivery-deficit"
+        elif self.declines >= PROMOTE_DECLINES:
+            reason = "falling-peaks"
+        elif elapsed < PROMOTE_S:
+            reason = "observation"
+        elif self.refills < PROMOTE_REFILLS:
+            reason = "too-few-refills"
+        elif advanced < elapsed * 0.95 or video < elapsed * 0.90:
+            reason = "media-rate"
+        else:
+            if now - self.last_ready >= 10:
+                self.report(now, "delivery-ready", "caught-up")
+                self.last_ready = now
+            return True
+        if now - self.last_report >= 10:
+            self.report(now, "held", reason)
+            self.last_report = now
+        return False
 
 
 class AnalysisTrace:
@@ -3233,16 +3316,29 @@ class ContentState:
                     return kind, start, end - start
         return None
 
-    def promotable(self, now):
+    def promotion_block(self, now):
         if not video_checks():
-            audible = self.audio_seen is not None and now - self.audio_seen <= 5 and self.quiet is None
-            return (self.source_height or 0) >= PROMOTE_HEIGHT and (not SILENCE_S or audible)
+            if (self.source_height or 0) < PROMOTE_HEIGHT:
+                return "height"
+            if SILENCE_S and (self.audio_seen is None or now - self.audio_seen > 5 or self.quiet is not None):
+                return "silent-or-stale-audio"
+            return None
         picture = self.picture
         if picture is None:
-            return False
+            return "missing-picture"
         height, seen, dark, still = picture
-        return (height >= PROMOTE_HEIGHT and now - seen <= 10
-                and not (BLACK_S and dark) and not (FROZEN_S and still))
+        if height < PROMOTE_HEIGHT:
+            return "height"
+        if now - seen > 10:
+            return "stale-picture"
+        if BLACK_S and dark:
+            return "black"
+        if FROZEN_S and still:
+            return "frozen"
+        return None
+
+    def promotable(self, now):
+        return self.promotion_block(now) is None
 
 
 def content_cmd():
@@ -3446,16 +3542,18 @@ class SwitchingUpstream(Upstream):
             return True
         monitor = self.monitor
         header_only = not (video_checks() or SILENCE_S)
-        if (monitor is not None and (header_only or not monitor.done.is_set())
-                and monitor.state.promotable(time.monotonic())):
-            return True
+        reason = "analysis-unavailable"
+        if monitor is not None and (header_only or not monitor.done.is_set()):
+            reason = monitor.state.promotion_block(time.monotonic())
+            if reason is None:
+                return True
         picture = monitor.state.picture if monitor is not None else None
         header = monitor.state.source_height if monitor is not None else None
         height = picture[0] if picture else (header or "unknown")
-        if self.promotion_hold != height:
-            log(f"failover: holding promotion of {self.rotation.current}, "
-                f"height={height} minimum={PROMOTE_HEIGHT}, awaiting eligible picture", stderr=False)
-            self.promotion_hold = height
+        if self.promotion_hold != (height, reason):
+            log(f"failover: holding promotion of {self.rotation.current}, reason={reason} "
+                f"height={height} minimum={PROMOTE_HEIGHT}", stderr=False)
+            self.promotion_hold = (height, reason)
         return False
 
     def recovering(self, now):
@@ -3554,9 +3652,10 @@ class SwitchingUpstream(Upstream):
             super().pass_on(data)
             self.rotation.needs_probe = False
             if self.rotation.failed:
-                self.candidate = BackupHealth(time.monotonic(), self.parser)
-                log(f"failover: provisional stream {self.rotation.current}, checking {PROMOTE_S:g}s of delivery",
-                    stderr=False)
+                self.candidate = BackupHealth(time.monotonic(), self.parser, self.rotation.current)
+                log(f"failover: provisional stream {self.rotation.current}, checking {PROMOTE_S:g}s of delivery "
+                    f"refills={PROMOTE_REFILLS} max_gap={PROMOTE_GAP_S:g}s recovery={PROMOTE_RECOVERY_MS}ms "
+                    f"max_deficit={PROMOTE_DEFICIT_MS}ms max_declines={PROMOTE_DECLINES}", stderr=False)
         else:
             super().pass_on(data)
             if (self.candidate is not None and self.response is not None

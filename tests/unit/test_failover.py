@@ -407,8 +407,8 @@ def test_measured_handoff_increases_time_left_to_switch(resv, trickle):
 def test_provisional_backup_must_keep_delivering(resv, parser, fault):
     parser.video.last = 0
     check = resv.BackupHealth(0, parser)
-    for n in range(1, 26):
-        if fault == "stall" and 5 < n < 15:
+    for n in range(1, 66):
+        if fault == "stall" and 5 < n < 23:
             continue
         parser.cum_pcr = (0.1 if fault == "trickle" else 0.5) * n
         if fault == "burst":
@@ -425,10 +425,10 @@ def test_provisional_backup_must_keep_delivering(resv, parser, fault):
 def test_backup_health_allows_normal_bursts_and_timestamp_wrap(resv, parser):
     parser.video.last = (1 << 33) - 90000
     check = resv.BackupHealth(0, parser)
-    for n in (3, 6, 9, 12):
+    for n in range(3, 31, 3):
         parser.video.last = (n - 1) * 90000
         parser.cum_pcr = float(n)
-        assert check.healthy(n, parser) == (n == 12)
+        assert check.healthy(n, parser) == (n == 30)
 
 
 def test_dont_rotate_to_a_failed_source_during_probation(trickle):

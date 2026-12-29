@@ -35,6 +35,12 @@ Two switches control the analysis cost when automatic failover is enabled. Both 
 | Frozen picture (seconds) | 20 | `RESV_FROZEN_S` | 1 to 600 seconds of unchanged nonblack keyframes. Zero disables this check. |
 | Silence threshold (dB below full scale) | 55 | `RESV_QUIET_DB` | 55 means the measured audio peaks must stay at or below −55 dBFS. |
 | Minimum height for promotion (pixels) | 540 | `RESV_PROMOTE_HEIGHT` | Require a measured video height of at least this many pixels before saving the order. Maximum 4320. |
+| Promotion observation (seconds) | 30 | `RESV_PROMOTE_S` | Minimum observation and rolling peak history, 5 to 600 seconds. |
+| Minimum refills for promotion | 4 | `RESV_PROMOTE_REFILLS` | 1 to 60 distinct recoveries. Count at most one per second. |
+| Maximum gap between recoveries (seconds) | 8 | `RESV_PROMOTE_GAP_S` | Restart observation after a longer gap. Choose 1 to 30 seconds. |
+| Refill tolerance (milliseconds) | 2000 | `RESV_PROMOTE_RECOVERY_MS` | How close to the best recent delivery level a refill must come to count. Choose 0 to 3000 ms. |
+| Maximum deficit at promotion (milliseconds) | 300 | `RESV_PROMOTE_DEFICIT_MS` | Require this much or less outstanding loss before saving, from zero to the refill tolerance. |
+| Consecutive falling peaks blocking promotion | 4 | `RESV_PROMOTE_DECLINES` | Block promotion after 1 to 30 successive drops in refill peaks until a peak holds steady or rises. |
 
 Turning a switch off writes zero for its duration variables in the generated command. The plugin retains the configured values for the next time you turn it on. Set minimum height to zero to remove the promotion floor.
 
@@ -45,7 +51,7 @@ The checks sample pictures. A change between keyframes can be missed, long keyfr
 For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example uses a 60-second target, a 12-second dry exit, AAC and audio gap filling.
 
 ```text
-RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_SILENCE_S=20 RESV_BLACK_S=10 RESV_FROZEN_S=20 RESV_QUIET_DB=55 RESV_PROMOTE_HEIGHT=540 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
+RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_SILENCE_S=20 RESV_BLACK_S=10 RESV_FROZEN_S=20 RESV_QUIET_DB=55 RESV_PROMOTE_HEIGHT=540 RESV_PROMOTE_S=30 RESV_PROMOTE_REFILLS=4 RESV_PROMOTE_GAP_S=8 RESV_PROMOTE_RECOVERY_MS=2000 RESV_PROMOTE_DEFICIT_MS=300 RESV_PROMOTE_DECLINES=4 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
 ```
 
 | Profile option | Default | Meaning |
@@ -58,7 +64,6 @@ RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_f
 | `RESV_FAILOVER_MIN_S` | 12 | Missing seconds of incoming media that trigger a switch even with ample video in reserve. Also used by the low-reserve silence check. |
 | `RESV_FAILOVER_RESERVE_S` | 10 | Start comparing the growing shortfall with the remaining reserve. A slow measured handoff can raise the point at which the worker intervenes. |
 | `RESV_RESERVE_WAIT_S` | 0 | Extra time allowed for the initial reserve, capped at two seconds. Set to zero for no extra wait. |
-| `RESV_PROMOTE_S` | 12 | Minimum seconds of sustained delivery before a replacement can become first choice. |
 | `RESV_FAILOVER_OPEN_S` | 8 | HTTP opening timeout and a separate deadline for a usable replacement video start |
 | `RESV_STALL_S` | 25 | Hard silence threshold. Zero disables the stall checks. Backup validation still runs. |
 
@@ -127,7 +132,13 @@ The worker waits up to five seconds for the input command at startup or automati
 
 A backup must supply a video random-access point recognized by the TS parser and at least 0.4 seconds of moving PCR. Until then its first bytes are held back, up to 8 MiB. This is a transport-level check. It cannot prove the player can decode the feed or that it carries the intended program.
 
-Usable bytes enter playback immediately. The worker waits at least 12 seconds before saving a new order. It requires continued video timestamp progress, at least 95% of real-time PCR progress and at most a second of outstanding loss. A gap over 3.5 seconds, continuity errors, sync loss or a backwards program clock restarts the check. A failed provisional source joins the failed list. The worker verifies the active session, viewer and unchanged order again before writing.
+Usable bytes enter playback immediately. The six promotion controls only affect saving the new source order. After changing a setting, save and run **Generate Stream Profile**. By default, qualification takes at least 30 seconds and four refills. A source sending six seconds of video every six seconds can qualify. A single large initial burst followed by a trickle cannot.
+
+The worker subtracts elapsed time from incoming media time (PCR). The deficit measures how far that result has fallen below its best level in the observation window. A refill within two seconds of the peak keeps observation alive, but saving requires a deficit of 300 ms or less. Packet reads within a second count together, with the best reading used for that refill. Four successively lower peaks hold promotion. A steady feed can count once per second. The worker also requires PCR to advance at least 95% as fast as real time and video timestamps at least 90%.
+
+A gap over eight seconds between recoveries, continuity errors, sync loss, PCR anomalies or video clock drift restart observation. A failed provisional source joins the failed list. The worker verifies the picture and configured height, then checks the active session, viewer and unchanged order before writing.
+
+Look for `promotion held`, `promotion reset` and `promotion delivery-ready` in the worker log. These include the stream ID, reason, elapsed observation time, refill count, gap, deficit and consecutive declines. A hold during a normal gap can clear as more packets arrive. A reset starts a new observation period. `holding promotion` gives the content or height reason if delivery passes but the media check fails. Only `promoted stream` confirms a successful save.
 
 When `RESV_REPLAY_SKIP=1`, a manual or automatic change of stream ID starts a new clock. The worker keeps the start of the replacement even if its timestamps overlap the old feed. A later reconnect to that same stream can skip video already received from it.
 

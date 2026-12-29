@@ -14,7 +14,9 @@ Dispatcharr's Advanced Stream Analysis provides a secondary warning when availab
 Set **Extra startup wait (seconds)** to Off (default) or 0.5–2 seconds, then save and generate the profile.
 Off keeps the normal prefill without waiting for the buffer target. The worker uses measured handoff times
 to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
-and must sustain delivery for at least 12 seconds before it becomes the first choice for the next tune.
+and by default must show at least 30 seconds of sustained delivery with four refills before it becomes
+the first choice for the next tune. The plugin exposes the promotion thresholds. Save and run
+**Generate Stream Profile** after changing them.
 See the [failover setup and limits](docs/FAILOVER.md).
 Keep the private API key on the Dispatcharr server in `/data/reservoarr_failover/dispatcharr.key`
 with mode `0600` and the parent directory set to `0700`. The build needs no credentials.

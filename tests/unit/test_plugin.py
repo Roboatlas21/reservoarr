@@ -383,7 +383,8 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
         "RESV_FAILOVER=1", "RESV_CHANNEL_ID={channelId}",
         "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", "RESV_RESERVE_WAIT_S=0",
         "RESV_SILENCE_S=20", "RESV_BLACK_S=10", "RESV_FROZEN_S=20", "RESV_QUIET_DB=55",
-        "RESV_PROMOTE_HEIGHT=540", *expected,
+        "RESV_PROMOTE_HEIGHT=540", "RESV_PROMOTE_S=30", "RESV_PROMOTE_REFILLS=4", "RESV_PROMOTE_GAP_S=8",
+        "RESV_PROMOTE_RECOVERY_MS=2000", "RESV_PROMOTE_DEFICIT_MS=300", "RESV_PROMOTE_DECLINES=4", *expected,
     ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
     assert box.profiles == [profile]
@@ -420,17 +421,24 @@ def test_content_profile_settings(box):
     key = box.dir / "dispatcharr.key"
     key.write_text("test-value")
     key.chmod(0o600)
-    settings = dict(silence_s=31, black_s="0", frozen_s=35, quiet_db=67, promote_height=720)
+    settings = dict(silence_s=31, black_s="0", frozen_s=35, quiet_db=67, promote_height=720, promote_s=45,
+                    promote_refills=7, promote_gap_s=9, promote_recovery_ms="800", promote_deficit_ms=250,
+                    promote_declines=3)
     assert settings.keys() <= {f["id"] for f in plugin.fields if f["type"] == "number"}
     run(plugin, "generate_profile", automatic_failover=True, **settings)
     old = box.profiles[0].parameters
     for field, value in settings.items():
         assert f"RESV_{field.upper()}={value} " in old
     for field, value in (("silence_s", 0), ("black_s", None), ("black_s", -1), ("quiet_db", False),
-                         ("promote_height", "540 RESV_TARGET_S=1"), ("frozen_s", 2.5)):
+                         ("promote_height", "540 RESV_TARGET_S=1"), ("frozen_s", 2.5), ("promote_s", 4),
+                         ("promote_refills", 0), ("promote_gap_s", 31), ("promote_recovery_ms", 3001),
+                         ("promote_deficit_ms", -1), ("promote_declines", False)):
         with pytest.raises(RuntimeError, match="whole number"):
             run(plugin, "generate_profile", automatic_failover=True, **{field: value})
         assert box.profiles[0].parameters == old
+    with pytest.raises(RuntimeError, match="refill tolerance"):
+        run(plugin, "generate_profile", automatic_failover=True, promote_recovery_ms=100, promote_deficit_ms=200)
+    assert box.profiles[0].parameters == old
 
 
 @pytest.mark.parametrize("failover", [True, False])

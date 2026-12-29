@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.14.1"
+    version = "6.15.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -55,7 +55,19 @@ class Plugin:
         ("quiet_db", "Silence threshold (dB below full scale)", 55, range(1, 101),
          "55 means audio peaks at or below -55 dBFS count as silence. Higher numbers require quieter audio."),
         ("promote_height", "Minimum height for promotion (pixels)", 540, range(4321),
-         "Lower or unknown resolutions can play as backups. Zero disables the height requirement. "
+         "Lower or unknown resolutions can play as backups. Zero disables the height requirement."),
+        ("promote_s", "Promotion observation (seconds)", 30, range(5, 601),
+         "Watch a replacement for 5 to 600 seconds before saving its priority. Playback continues during this time."),
+        ("promote_refills", "Minimum refills for promotion", 4, range(1, 61),
+         "Require 1 to 60 separate recoveries. Steady feeds count at most once per second."),
+        ("promote_gap_s", "Maximum gap between recoveries (seconds)", 8, range(1, 31),
+         "Restart observation if delivery fails to catch up within 1 to 30 seconds. This does not delay failover."),
+        ("promote_recovery_ms", "Refill tolerance (milliseconds)", 2000, range(3001),
+         "Count a refill when the feed is this close to its best delivery level. Choose 0 to 3000 ms."),
+        ("promote_deficit_ms", "Maximum deficit at promotion (milliseconds)", 300, range(3001),
+         "Require this much or less outstanding loss before saving. Cannot exceed the refill tolerance."),
+        ("promote_declines", "Consecutive falling peaks blocking promotion", 4, range(1, 31),
+         "Hold promotion after 1 to 30 successively lower refill peaks. "
          "Save and run Generate Stream Profile to apply these automatic failover settings."),
     )
     reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",
@@ -383,7 +395,7 @@ class Plugin:
             video = self.settings.get("detect_video", True)
             if not isinstance(audio, bool) or not isinstance(video, bool):
                 return {"status": "error", "message": "Select the audio and video switches, then generate again."}
-            content = []
+            thresholds = {}
             for field, label, default, allowed, _ in self.content_options:
                 value = self.settings.get(field, default)
                 try:
@@ -395,8 +407,11 @@ class Plugin:
                     return {"status": "error", "message": f"{label} requires a whole number ({choices})."}
                 if (field == "silence_s" and not audio) or (field in ("black_s", "frozen_s") and not video):
                     number = 0
-                content.append(f"RESV_{field.upper()}={int(number)}")
-            if video and "RESV_BLACK_S=0" in content and "RESV_FROZEN_S=0" in content:
+                thresholds[field] = int(number)
+            if thresholds["promote_deficit_ms"] > thresholds["promote_recovery_ms"]:
+                return {"status": "error", "message": "Maximum deficit cannot exceed the refill tolerance."}
+            content = [f"RESV_{key.upper()}={value}" for key, value in thresholds.items()]
+            if video and not (thresholds["black_s"] or thresholds["frozen_s"]):
                 return {"status": "error",
                         "message": "Choose a positive black or frozen duration, or turn video detection off."}
             key = Path(self.dst_dir) / "dispatcharr.key"

@@ -64,7 +64,12 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
     key.write_text("loopback-test")
     key.chmod(0o600)
     channel = str(uuid.uuid4())
-    media = synth_ts.read_bytes()[:188 * 32000]
+    # Exercise the default observation period with six-second batches.
+    # Keep coverage of a shorter configured window on smooth responses.
+    burst = modern and not stop_during_open and not trickle
+    window = 30 if burst else 12
+    backup = synth_ts.read_bytes()[:188 * 80000]
+    media = backup[:188 * 32000]
     done = threading.Event()
     stopping = threading.Event()
     opening = threading.Event()
@@ -158,13 +163,16 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
                         primary_ready.wait(12)
                     else:
                         # A usable start alone must never change priorities.
-                        # Continue at real time after the initial six seconds.
+                        # Continue at real time, either steadily or in batches.
                         front = 188 * 9600
-                        self.wfile.write(media[:front])
-                        for pos in range(front, len(media), 188 * 320):
-                            if done.wait(0.20):
+                        self.wfile.write(backup[:front])
+                        batch = front if burst else 188 * 320
+                        deadline = time.monotonic()
+                        for pos in range(front, len(backup), batch):
+                            deadline += 6 if burst else 0.20
+                            if done.wait(max(0, deadline - time.monotonic())):
                                 return
-                            self.wfile.write(media[pos:pos + 188 * 320])
+                            self.wfile.write(backup[pos:pos + batch])
                         done.wait(8)
                 finally:
                     with guard:
@@ -220,6 +228,8 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
         env = dict(os.environ, RESV_FAILOVER="1", RESV_CHANNEL_ID=str(server.server_port),
                    RESV_API_PORT=str(server.server_port), RESV_API_KEY_FILE=str(key),
                    RESV_LOG_DIR=str(tmp_path), RESV_TARGET_S=target, RESV_DRY_EXIT_S="12")
+        if not burst:
+            env["RESV_PROMOTE_S"] = str(window)
         if modern and not stop_during_open:
             env.update(RESV_STREAM_INFO="1", RESV_FFMPEG_STATS="1", RESV_START_AT_KEYFRAME="1")
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -249,8 +259,9 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
                 while "provisional stream 2" not in log.read_text() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 assert "provisional stream 2" in log.read_text()
-                assert not changed.wait(10), "promoted before the sustained delivery check"
-                assert changed.wait(8), log.read_text()
+                assert not changed.wait(window - 2), "promoted before the sustained delivery check"
+                assert changed.wait(11), log.read_text()
+                assert "promotion delivery-ready stream=2" in log.read_text()
                 assert saved == [{"streams": [2, 1]}]
                 if trickle:
                     message = next(line for line in log.read_text().splitlines() if "upstream shortfall" in line)

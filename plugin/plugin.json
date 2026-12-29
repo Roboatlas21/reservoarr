@@ -1,6 +1,6 @@
 {
   "name": "Reservoarr Failover",
-  "version": "6.14.1",
+  "version": "6.15.0",
   "description": "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling.",
   "author": "brko7",
   "maintainers": [
