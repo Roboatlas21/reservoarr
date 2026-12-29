@@ -2689,6 +2689,23 @@ class ApiFailure(Exception):
     pass
 
 
+def dispatch_snapshot(state):
+    """Only aggregate, allowlisted fields from an existing status lookup."""
+    phase = state.get("state")
+    if phase not in ("active", "connecting", "buffering", "initializing", "stopping", "stopped", "error"):
+        phase = "unknown"
+    fields = [f"dispatch={phase}"]
+    for name in ("client_count", "cushion_remaining", "buffer_index"):
+        value = state.get(name)
+        if type(value) in (float, int):
+            fields.append(f"{name}={value}")
+    clients = state.get("clients")
+    if (isinstance(clients, list) and clients
+            and all(isinstance(c, dict) and type(c.get("bytes_sent")) is int for c in clients)):
+        fields.append(f"client_bytes={sum(c['bytes_sent'] for c in clients)}")
+    return " ".join(fields)
+
+
 class Rotation:
     """One failed chain at a time. Only the fetcher writes the saved order."""
 
@@ -2705,6 +2722,7 @@ class Rotation:
         self.handoff_lock = threading.Lock()
         self.recovery_started = None
         self.needs_probe = False
+        self.last_write = None
         self.attached = threading.Event()
         self.detached = threading.Event()
 
@@ -2783,6 +2801,7 @@ class Rotation:
                 self.attached.clear()
                 self.replacement = None
                 self.expected = target
+            log(f"failover: requesting stream {self.current} -> {target}", stderr=False)
             try:
                 self.api.switch(target)
             except ApiFailure as exc:
@@ -2859,7 +2878,8 @@ class Rotation:
             new = [self.current] + [s for s in order if s != self.current and s not in failed] + failed
             if new != order:
                 self.api.save(new)
-                log(f"failover: promoted stream {self.current}, moved failed streams {failed} to the end")
+                log(f"failover: promoted stream {self.current}, moved failed streams {failed} to the end "
+                    f"({dispatch_snapshot(state)})")
         except Exception as exc:
             log(f"failover: priority update failed ({type(exc).__name__}), keeping playback")
 
@@ -2949,6 +2969,69 @@ class ProfileGuard:
             raise ProfileUnavailable(f"cannot verify provider capacity ({type(exc).__name__})") from exc
 
 
+def loss_threshold(reserve):
+    if reserve <= FAILOVER_RESERVE_S:
+        return min(FAILOVER_MIN_S, max(3.0, reserve))
+    return FAILOVER_MIN_S
+
+
+class AnalysisTrace:
+    """Report the same samples used by the watcher, without polling the API again."""
+
+    def __init__(self, upstream):
+        self.upstream = upstream
+        self.last = time.monotonic()
+        self.media = upstream.parser.cum_pcr
+        self.waited = upstream.reservoir.waited
+        self.detailed_until = self.last + 3.0
+        self.source = upstream.rotation.current
+        self.low = False
+        self.phase = None
+
+    def record(self, sampled_at, loss, decision):
+        up = self.upstream
+        rot = up.rotation
+        # A lookup can take appreciable time. Timestamp the current levels
+        # after the lookup and keep the age of the original loss observation.
+        now = time.monotonic()
+        sample = up.cushion
+        if sample is None:
+            return
+        reserve = sample[0]
+        low = reserve <= FAILOVER_RESERVE_S
+        if up.response is None or rot.detached.is_set() or up.force.is_set():
+            phase = "handoff"
+        elif up.probe is not None:
+            phase = "probe"
+        elif up.reservoir.full:
+            phase = "full"
+        elif not up.reservoir.bytes:
+            phase = "empty"
+        else:
+            phase = "low" if low else "playing"
+        # Log the first seconds of drain and recovery at the watcher cadence.
+        # Bound the volume on a feed that runs near empty indefinitely.
+        changed = self.phase != phase
+        if (rot.current != self.source or (changed and phase in ("handoff", "probe"))
+                or (low and not self.low and self.phase is not None)):
+            self.detailed_until = now + 12.0
+        self.source, self.phase, self.low = rot.current, phase, low
+        dt = now - self.last
+        if (decision == "hold" and now > self.detailed_until and dt < STATS_EVERY_S
+                and not (changed and dt >= 1.0) and not (loss >= 3 and dt >= 2.0)):
+            return
+        media, waited = up.parser.cum_pcr, up.reservoir.waited
+        last = rot.last_write
+        age = "n/a" if last is None else f"{max(0, now - last):.2f}s"
+        pending = up.reservoir.in_total - sample[1]
+        log(f"failover: sample stream={rot.current} phase={phase} elapsed={dt:.2f}s "
+            f"media_in={media - self.media:.2f}s reserve={reserve:.2f}s loss={loss:.2f}s "
+            f"threshold={loss_threshold(reserve):.2f}s input_wait={waited - self.waited:.2f}s "
+            f"pipe_idle={age} pending_bytes={pending} processing={int(up.processing)} "
+            f"check_ms={(now - sampled_at) * 1000:.0f} decision={decision} {up.analysis_check}", stderr=False)
+        self.last, self.media, self.waited = now, media, waited
+
+
 class SwitchingUpstream(Upstream):
     """The only media reader. Keep unverified replacement bytes out of the reservoir."""
 
@@ -3030,6 +3113,11 @@ class SwitchingUpstream(Upstream):
                     # A manual selection needs a fresh remux, not a demotion.
                     self.stop.set()
                 raise ValueError("backup has incompatible service or track mapping")
+            now = time.monotonic()
+            started = self.rotation.recovery_started
+            elapsed = f" recovery={now - started:.2f}s" if started is not None else ""
+            log(f"failover: usable video stream={self.rotation.current} probe_pcr={self.probe.cum_pcr:.2f}s"
+                f"{elapsed}", stderr=False)
             data, self.pending, self.probe = bytes(self.pending), bytearray(), None
             super().pass_on(data)
             self.rotation.needs_probe = False
@@ -3092,12 +3180,12 @@ class SwitchingUpstream(Upstream):
                 and self.probe is None and not self.processing and not self.reservoir.full
                 # With a small reserve, switch once the missing media
                 # equals what remains. Allow normal gaps of up to 3s.
-                and (shortfall >= FAILOVER_MIN_S
-                     or (sample[0] <= FAILOVER_RESERVE_S and shortfall >= max(3.0, sample[0]))
+                and (shortfall >= loss_threshold(sample[0])
                      or (shortfall == 0 and sample[0] <= min(2.0, FAILOVER_RESERVE_S))))
 
     def switch_signal(self, live, *, confirm, shortfall=0.0):
         """Verify the viewer and source. Healthy downstream is expected on an early switch."""
+        self.analysis_check = "check=local"
         if not self.ready_for_switch(live, shortfall):
             return False
         rot = self.rotation
@@ -3109,8 +3197,10 @@ class SwitchingUpstream(Upstream):
                 # no distinct backup. The fetcher rechecks order on switch.
                 order, eligible = rot.api.sources(timeout=0.5)
                 if source not in order or not any(url != eligible.get(source) for url in eligible.values()):
+                    self.analysis_check = "check=no_alternative"
                     return False
             state = rot.api.status(timeout=0.5)
+            self.analysis_check = "check=status " + dispatch_snapshot(state)
             left = state.get("cushion_remaining")
             empty = type(left) in (int, float) and left == 0 and state.get("state") == "buffering"
             return ((shortfall > 0 or empty) and state.get("state") in ("active", "buffering")
@@ -3120,34 +3210,42 @@ class SwitchingUpstream(Upstream):
         except (ApiFailure, OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError):
             # Optional telemetry. Missing or stale observations never trigger
             # a switch or interfere with the independent silence watchdog.
+            self.analysis_check = "check=api_unavailable"
             return False
 
     def watch_analysis(self):
         # Watch the provider locally. Dispatcharr sees only our paced output,
         # so its own empty-buffer report is a fallback for unmeasurable gaps.
         history = deque()
+        trace = AnalysisTrace(self)
         previous = None
         while not self.stop.wait(0.5):
             live = self.response
-            loss = self.input_shortfall(live, history, time.monotonic())
+            now = time.monotonic()
+            loss = self.input_shortfall(live, history, now)
             early = loss > 0 and self.ready_for_switch(live, loss)
             shortfall = loss if early else 0.0
             confirm = previous is not None and previous[0] is live and previous[1] == early
             # Only act if the source is still losing ground. A burst that
             # catches up or a feed back at real time cancels confirmation.
             if confirm and early and loss <= previous[2] + 0.01:
+                self.analysis_check = "check=loss_not_growing"
+                trace.record(now, loss, "cancel")
                 previous = None
                 continue
             previous = None
             if not self.switch_signal(live, confirm=confirm, shortfall=shortfall):
+                trace.record(now, loss, "hold")
                 continue
             if not confirm:
+                trace.record(now, loss, "candidate")
                 previous = (live, early, loss)
                 continue
             with self.lock:
                 if not self.ready_for_switch(live, shortfall):
                     continue
                 self.analysis_cut = live
+            trace.record(now, loss, "switch")
             if early:
                 log(f"failover: upstream shortfall {loss:.1f}s, local reserve {self.cushion[0]:.1f}s")
             else:
@@ -3442,7 +3540,8 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 pending[:0] = tail
                 if stream.diagnostics is not None:
                     stream.diagnostics.attach(link, same_source=reconnect and target == rotation.current)
-                log(f"failover: bridge replaced, replaying {len(tail)} unpublished bytes")
+                log(f"failover: bridge replaced, replaying {len(tail)} unpublished bytes "
+                    f"({dispatch_snapshot(state)})")
                 rotation.replacement = target, url, ua
                 rotation.detached.clear()
                 rotation.attached.set()
@@ -3477,6 +3576,11 @@ def relay_bridges(listener, link, reader, stream, rotation):
                     link.close()
                     link = None
                     continue
+                now = time.monotonic()
+                last, rotation.last_write = rotation.last_write, now
+                if last is not None and now - last >= 1.0:
+                    log(f"failover: Dispatcharr pipe resumed after {now - last:.2f}s without a write "
+                        f"stream={rotation.current}", stderr=False)
                 del pending[:sent]
     except Exception as exc:
         log(f"failover: stopped unsafe handoff ({type(exc).__name__})")
@@ -3511,7 +3615,9 @@ def serve_channel(listener, channel):
     reader, writer = os.pipe()
     os.dup2(writer, 1)
     os.close(writer)
-    log(f"failover: worker {os.getpid()} serving channel {channel}")
+    log(f"failover: worker {os.getpid()} serving channel {channel} stream={rotation.current} "
+        f"target={TARGET_S:g}s floor={FLOOR:g}x headstart={HEADSTART_S:g}s "
+        f"loss_limit={FAILOVER_MIN_S:g}s low_reserve={FAILOVER_RESERVE_S:g}s")
     threading.Thread(target=relay_bridges, args=(listener, link, reader, stream, rotation), daemon=True).start()
     try:
         stream.run()

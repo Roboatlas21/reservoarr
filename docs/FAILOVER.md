@@ -61,6 +61,19 @@ Dispatcharr retains its own timeout. Slow local requests, startup failures or a 
 
 In `delaybuf.log`, look for `upstream shortfall` and the reserve at the decision. `Dispatcharr reports buffering` identifies a downstream trigger. A subsequent `promoted stream` confirms that Dispatcharr accepted the new order.
 
+## Reading the failover log
+
+The worker line records the initial stream, reserve target, pacing floor, head start and thresholds. At the defaults playback starts after a short prefill. The worker releases about five seconds of video promptly, then feeds the player at least one second of video per second. If the initial burst leaves 16 seconds in reserve and the provider keeps up exactly, the reserve stays near 16 seconds. Reaching the 30-second target would require another 14 seconds of surplus video.
+
+`failover: sample` records the decisions from the existing half-second watcher. It logs more frequently at startup, when the reserve runs low and during a handoff. Steady feeds normally get one sample every 15 seconds. The log uses the same local API checks as the switcher.
+
+- Compare `media_in` (incoming program clock advance) with `elapsed` (wall time). Both cover the period since the last sample line. The clock can be unavailable during startup and source changes.
+- Compare `reserve` with `loss` and `threshold`. The deficit resets on a new connection. `candidate` needs another observation before `switch`. A replacement with only two seconds left can run dry before the three-second minimum and confirmation. `hold` can include a local guard or an unsuccessful status check.
+- `usable video` records a compatible video start and how long recovery took. Promotion confirms that initial check and the saved order. A replacement can subsequently slow down.
+- `input_wait` counts time the release thread waited for data. `pending_bytes` counts input since the last reserve estimate, `processing` flags a read still being handed off, and `check_ms` measures elapsed time since sampling loss, including any API checks.
+- `pipe_idle` measures time since the last successful write toward Dispatcharr. Gaps of at least one second log their duration when writes resume. These include bridge replacement and backpressure.
+- When available, `dispatch`, `cushion_remaining`, `buffer_index` and `client_bytes` are Dispatcharr's state, estimated downstream cushion, published chunk index and aggregate bytes sent to current clients. A client change can reset the byte count. These measurements cannot establish what a player displayed.
+
 ## What happens on failure
 
 The input command attaches to a single worker for that channel through a local Unix socket. Only the worker fetches media. It owns the reservoir and FFmpeg process. When a feed closes or a read fails, it releases the old response before asking Dispatcharr for an alternative. A silent feed can also trigger a switch when the watchdog conditions above are met. Filling the reservoir to its memory limit is intentional backpressure.

@@ -260,6 +260,16 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
             assert calls == ["/1.ts", "/2.ts"] and peak == 1
             assert published > 0 and len(bridges) == 2
             assert log.read_text().count("prefill done") == 1
+            trace = log.read_text()
+            assert "target=30s" in trace and "requesting stream 1 -> 2" in trace
+            if stop_during_open:
+                assert "usable video stream=2" not in trace
+            else:
+                assert "usable video stream=2" in trace and "recovery=" in trace
+            assert "dispatch=active client_count=1" in trace
+            if modern and not stop_during_open:
+                assert "Dispatcharr pipe resumed after" in trace
+            assert "loopback-test" not in trace
         finally:
             contender.close()
             stop_channel()

@@ -1,6 +1,7 @@
 """Opt-in failover policy. No credentials, provider or Dispatcharr needed."""
 import threading
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -359,6 +360,70 @@ def test_input_shortfall_switches_before_client_drain(resv, trickle, monkeypatch
     assert up.cushion[0] >= {30: 15, 16: 6.5, 6: 1}[reserve]
     resv.abort_read.assert_called_once_with(up.response)
     api.save.assert_not_called()
+    trace = Path(resv.LOG_FILE).read_text()
+    assert "decision=candidate" in trace and "decision=switch" in trace
+    assert "dispatch=active" in trace
+    if budget:
+        assert f"cushion_remaining={budget}" in trace
+
+
+def test_tiny_reserve_logs_why_it_emptied_before_switch(resv, trickle, monkeypatch):
+    up, api, state = trickle
+    state.update(state="active", cushion_remaining=2.7, clients=[dict(bytes_sent=242, ip_address="private")])
+    now = 0.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+    up.rotation.last_write = 0.5
+
+    def tick(dt):
+        nonlocal now
+        now += dt
+        up.parser.cum_pcr = 10
+        up.cushion = (max(0, 2.5 - now), 0)
+        up.reservoir.waited = max(0, now - 2.5)
+        return up.force.is_set() or now > 6
+
+    up.stop.wait = Mock(side_effect=tick)
+    up.watch_analysis()
+    lines = Path(resv.LOG_FILE).read_text().splitlines()
+    assert any("reserve=0.00s loss=2.00s threshold=3.00s" in s and "decision=hold" in s for s in lines)
+    assert any("loss=3.00s" in s and "decision=candidate" in s for s in lines)
+    decision, = (s for s in lines if "decision=switch" in s)
+    assert "media_in=0.00s" in decision and "input_wait=0.50s" in decision
+    assert "pipe_idle=3.50s" in decision and "client_bytes=242" in decision
+    assert "cushion_remaining=2.7" in decision and "private" not in decision
+    assert api.status.call_count == 8  # Six low-reserve checks, then candidate and confirmation.
+    assert api.sources.call_count == 1
+
+
+def test_trace_stays_quiet_at_realtime_and_uses_no_extra_requests(resv, trickle, monkeypatch):
+    up, api, _ = trickle
+    up.reservoir.bytes = 500
+    now = 0.0
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def tick(dt):
+        nonlocal now
+        now += dt
+        up.parser.cum_pcr = 16 + now
+        up.cushion = (16, 0)
+        return now > 64
+
+    up.stop.wait = Mock(side_effect=tick)
+    up.watch_analysis()
+    lines = Path(resv.LOG_FILE).read_text().splitlines()
+    assert len(lines) <= 11
+    assert "elapsed=15.00s media_in=15.00s reserve=16.00s loss=0.00s" in lines[-1]
+    api.status.assert_not_called()
+    api.sources.assert_not_called()
+
+
+def test_dispatch_snapshot_omits_private_and_unexpected_fields(resv):
+    state = {"url": "private", "state": "secret", "user_agent": "secret", "stream_name": "secret",
+             "clients": [dict(bytes_sent=12, ip_address="private"), dict(bytes_sent=23, user_id=71)],
+             "client_count": 2, "buffer_index": 17, "cushion_remaining": "private"}
+    assert resv.dispatch_snapshot(state) == "dispatch=unknown client_count=2 buffer_index=17 client_bytes=35"
+    state["clients"] = [None]
+    assert "client_bytes" not in resv.dispatch_snapshot(state)
 
 
 def test_moderate_slowdown_recovers_with_time_to_spare(resv, trickle, monkeypatch):
