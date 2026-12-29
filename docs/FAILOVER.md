@@ -24,7 +24,9 @@ RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_f
 | `RESV_API_PORT` | 5656 | HTTP port on 127.0.0.1 inside the same container |
 | `RESV_API_KEY_FILE` | /data/reservoarr/dispatcharr.key | Private file containing the key |
 | `RESV_FAILOVER_MIN_S` | 12 | Missing seconds of incoming media that trigger a switch even with ample video in reserve. Also used by the low-reserve silence check. |
-| `RESV_FAILOVER_RESERVE_S` | 10 | With this many seconds or less left locally, compare the growing shortfall with the remaining reserve. |
+| `RESV_FAILOVER_RESERVE_S` | 10 | Start comparing the growing shortfall with the remaining reserve. A slow measured handoff can raise the point at which the worker intervenes. |
+| `RESV_RESERVE_WAIT_S` | 1.5 | Extra time allowed for the initial reserve, capped at two seconds. Set to zero for no extra wait. |
+| `RESV_PROMOTE_S` | 12 | Minimum seconds of sustained delivery before a replacement can become first choice. |
 | `RESV_FAILOVER_OPEN_S` | 8 | HTTP opening timeout and a separate deadline for a usable replacement video start |
 | `RESV_STALL_S` | 25 | Hard silence threshold. Zero disables the stall checks. Backup validation still runs. |
 
@@ -44,12 +46,17 @@ The guard only covers workers using this mode in the same Linux network namespac
 
 Automatic failover watches the provider before the video reaches the player. No extra profile option is required. Keep Dispatcharr's own buffering timeout enabled as a fallback.
 
+After the usual prefill the worker gives the provider up to 1.5 additional seconds to deliver the target plus the initial five-second head start. It releases sooner if the target is reached, the buffer fills or the source changes. This is a one-time wait on a fresh tune. During playback it banks any surplus the provider sends, including bursts on replacement feeds. There is no extra pause on a handoff. At normal playback speed a feed delivering exactly one media second per second cannot grow a short reserve without a surplus.
+
 The worker checks the incoming MPEG-TS program clock (PCR) every half second. If ten real seconds pass and only two seconds of video arrive, the provider has fallen eight seconds behind. A catch-up burst reduces the shortfall. The worker keeps up to a minute of measurements for the current connection and drops them when the connection changes or the reservoir is full.
 
-With the default settings, the worker checks for a replacement under either condition.
+With the default settings, the worker checks for a replacement under any of these conditions.
 
 - The provider has fallen at least 12 seconds behind. Starting with 30 seconds of actual reserve leaves about 18 seconds for a switch before confirmation and connection delays.
-- At most 10 seconds remain and the provider has fallen behind by at least as much time as remains in reserve, with a three-second minimum. A feed starting with 16 seconds in reserve can switch after losing about eight seconds. A feed starting with six seconds can switch after losing about three.
+- At most 10 seconds remain and the shortfall equals or exceeds the remaining reserve, with a three-second minimum outside the handoff budget.
+- The reserve is within half a second of the handoff budget or below it. Here the threshold falls with the reserve, down to half a second in an emergency. For example, with two seconds remaining and a six-second handoff estimate, about 0.67 seconds of growing loss can start confirmation.
+
+The worker initially budgets six seconds for a handoff and 1.5 seconds for observation and cutover. It measures recovery from the start of rotation until usable replacement video arrives. It learns slower handoffs immediately. After faster handoffs the estimate falls by up to 20% at a time. The worker bounds the estimate to 2–12 seconds before adding the observation allowance. Measurements last for this tune only.
 
 The shortfall must still be growing on a second observation. The worker checks the viewer, session, source and availability of a distinct alternative through the local API. A healthy client buffer is expected. The old feed gets up to half a second to finish a video packet before the connection closes. Buffered video continues playing while the normal fetcher opens and verifies the backup.
 
@@ -68,8 +75,8 @@ The worker line records the initial stream, reserve target, pacing floor, head s
 `failover: sample` records the decisions from the existing half-second watcher. It logs more frequently at startup, when the reserve runs low and during a handoff. Steady feeds normally get one sample every 15 seconds. The log uses the same local API checks as the switcher.
 
 - Compare `media_in` (incoming program clock advance) with `elapsed` (wall time). Both cover the period since the last sample line. The clock can be unavailable during startup and source changes.
-- Compare `reserve` with `loss` and `threshold`. The deficit resets on a new connection. `candidate` needs another observation before `switch`. A replacement with only two seconds left can run dry before the three-second minimum and confirmation. `hold` can include a local guard or an unsuccessful status check.
-- `usable video` records a compatible video start and how long recovery took. Promotion confirms that initial check and the saved order. A replacement can subsequently slow down.
+- Compare `reserve`, `budget`, `loss` and `threshold`. The deficit resets on a new connection. `candidate` needs another observation before `switch`. `hold` can include a local guard or an unsuccessful status check.
+- `usable video` records a compatible start and measured recovery time. `provisional stream` marks the start of the delivery check. Only `promoted stream` confirms the new saved order.
 - `input_wait` counts time the release thread waited for data. `pending_bytes` counts input since the last reserve estimate, `processing` flags a read still being handed off, and `check_ms` measures elapsed time since sampling loss, including any API checks.
 - `pipe_idle` measures time since the last successful write toward Dispatcharr. Gaps of at least one second log their duration when writes resume. These include bridge replacement and backpressure.
 - When available, `dispatch`, `cushion_remaining`, `buffer_index` and `client_bytes` are Dispatcharr's state, estimated downstream cushion, published chunk index and aggregate bytes sent to current clients. A client change can reset the byte count. These measurements cannot establish what a player displayed.
@@ -88,11 +95,14 @@ The worker waits up to five seconds for the input command at startup or automati
 
 A backup must supply a video random-access point recognized by the TS parser and at least 0.4 seconds of moving PCR. Until then its first bytes are held back, up to 8 MiB. This is a transport-level check. It cannot prove the player can decode the feed or that it carries the intended program.
 
+Usable bytes enter playback immediately. The worker waits at least 12 seconds before saving a new order. It requires continued video timestamp progress, at least 95% of real-time PCR progress and at most a second of outstanding loss. A gap over 3.5 seconds, continuity errors, sync loss or a backwards program clock restarts the check. A failed provisional source joins the failed list. The worker verifies the active session, viewer and unchanged order again before writing.
+
 When `RESV_REPLAY_SKIP=1`, a manual or automatic change of stream ID starts a new clock. The worker keeps the start of the replacement even if its timestamps overlap the old feed. A later reconnect to that same stream can skip video already received from it.
 
 | Initial order | Event | Saved order |
 | --- | --- | --- |
-| A, B, C | A fails, B supplies video | B, C, A |
+| A, B, C | A fails, B passes the sustained delivery check | B, C, A |
+| A, B, C | A fails, B starts but stalls during the check, C passes | C, A, B |
 | A, B, C | A fails, B supplies no usable video, C works | C, A, B |
 | A, B, C | A fails, B has no capacity, C works | C, B, A |
 | A, B, C | No replacement works, or a manual switch occurs | Unchanged |

@@ -192,6 +192,8 @@ FAILOVER = os.getenv("RESV_FAILOVER") == "1"
 FAILOVER_MIN_S = env_num("RESV_FAILOVER_MIN_S", 12.0, above=True)
 FAILOVER_RESERVE_S = env_num("RESV_FAILOVER_RESERVE_S", 10.0, above=True)
 FAILOVER_OPEN_S = env_num("RESV_FAILOVER_OPEN_S", 8.0, above=True)
+RESERVE_WAIT_S = min(2.0, env_num("RESV_RESERVE_WAIT_S", 1.5))        # extra wait after normal prefill
+PROMOTE_S = env_num("RESV_PROMOTE_S", 12.0, above=True)               # sustained delivery before saving order
 GIVEUP_TRIES = env_num("RESV_GIVEUP_TRIES", 0, int)                   # exit after N no-data upstream tries so Dispatcharr fails over; 0=retry forever
 DRY_EXIT_S = env_num("RESV_DRY_EXIT_S", 5.0)                          # reservoir empty and no byte for this long: exit so Dispatcharr acts; 0=off
 DRY_EXIT_EVERY_S = 1860.0                                             # at most one such exit per URL; over Dispatcharr's 1800s retry window
@@ -2435,6 +2437,36 @@ class Stream:
             f"{time.monotonic() - t0:.1f}s into the tune")
         return b"".join(p.tables[pid] for pid in (0, p.pmt_pid) if pid in p.tables)
 
+    def build_reserve(self):
+        """Fill once, before playback. Never pause an existing viewer to refill."""
+        up = self.upstream
+        source = up.response
+        if not RESERVE_WAIT_S or source is None:
+            return
+        # The initial unpaced release belongs to Dispatcharr, not the reserve.
+        goal = TARGET_S + HEADSTART_S
+        started = time.monotonic()
+        deadline = started + RESERVE_WAIT_S
+        while not self.stop.is_set():
+            now = time.monotonic()
+            media = self.parser.cum_pcr
+            if (source is not up.response or up.force.is_set() or up.rotation.detached.is_set()
+                    or up.rotation.external or self.reservoir.eof):
+                reason = "source_changed"
+                break
+            if media - self.start_s >= goal:
+                reason = "target"
+                break
+            if self.reservoir.full or now >= deadline:
+                reason = "limit"
+                break
+            self.stop.wait(min(0.05, deadline - now))
+        else:
+            return
+        log(f"failover: initial fill {reason} extra={now - started:.2f}s media={media - self.start_s:.2f}s "
+            f"after_headstart={max(0, media - self.start_s - HEADSTART_S):.2f}s target={TARGET_S:g}s",
+            stderr=False)
+
     def run(self):
         self.fetcher = threading.Thread(target=self.upstream.run, daemon=True)
         self.fetcher.start()
@@ -2444,9 +2476,13 @@ class Stream:
         if self.reservoir.eof and not self.reservoir.bytes:
             log(f"no data before the fetcher gave up ({time.monotonic() - t0:.1f}s); exiting without ffmpeg")
             return
+        head = self.start_at_keyframe(t0) if START_AT_KEYFRAME else b""
+        if self.upstream.rotation:
+            self.build_reserve()
+            if self.stop.is_set():
+                return
         log(f"prefill done: {self.reservoir.bytes / 1e6:.1f}MB in {time.monotonic() - t0:.1f}s, "
             f"releasing stream to ffmpeg")
-        head = self.start_at_keyframe(t0) if START_AT_KEYFRAME else b""
 
         timeline = Timeline(timeline_path(), time.time()) if TS_CHANNEL else None
         offset = output_ts_offset(timeline, time.time())
@@ -2721,6 +2757,7 @@ class Rotation:
         self.external = False
         self.handoff_lock = threading.Lock()
         self.recovery_started = None
+        self.recovery_s = None
         self.needs_probe = False
         self.last_write = None
         self.attached = threading.Event()
@@ -2860,7 +2897,7 @@ class Rotation:
         return True
 
     def confirmed(self):
-        """Called only after a backup supplied a usable video start and moving PCR."""
+        """The fetcher verified continued delivery. Recheck the live session before saving."""
         failed, self.failed = self.failed, []
         if not failed:
             return
@@ -2870,7 +2907,7 @@ class Rotation:
                 log("failover: channel edited during switch, leaving priorities alone")
                 return
             state = self.api.status()
-            if (not self.matches(state, self.current) or not state.get("client_count")
+            if (not self.matches(state, self.current) or state.get("state") != "active" or not state.get("client_count")
                     or self.detached.is_set() or self.external):
                 return
             # A busy profile may have been skipped. Keep it ahead of failed
@@ -2969,10 +3006,56 @@ class ProfileGuard:
             raise ProfileUnavailable(f"cannot verify provider capacity ({type(exc).__name__})") from exc
 
 
-def loss_threshold(reserve):
+def handoff_budget(measured):
+    # In a new tune allow six seconds for the old response to close, the
+    # bridge to be replaced and usable media to arrive. Leave extra time
+    # for sampling, confirmation and a final video packet.
+    return (6.0 if measured is None else min(12.0, max(2.0, measured))) + 1.5
+
+
+def loss_threshold(reserve, measured=None):
+    budget = handoff_budget(measured)
+    if FAILOVER_RESERVE_S and reserve <= budget + 0.5:
+        # Normal bursts can be several seconds apart. With little left,
+        # never require three missing seconds out of a two-second reserve.
+        minimum = max(0.5, min(3.0, reserve / 3))
+        return min(FAILOVER_MIN_S, max(minimum, reserve - budget + 3.0))
     if reserve <= FAILOVER_RESERVE_S:
         return min(FAILOVER_MIN_S, max(3.0, reserve))
     return FAILOVER_MIN_S
+
+
+class BackupHealth:
+    """Track delivery after the initial burst. Only the fetcher updates this."""
+
+    def __init__(self, now, parser):
+        self.reset(now, parser)
+
+    def reset(self, now, parser):
+        self.start = self.progress = now
+        self.pts = self.last_pts = parser.video.last
+        self.pcr = self.last_pcr = parser.cum_pcr
+        self.best = now - self.pcr
+        self.errors = (parser.sync_losses, parser.cc_errors, parser.pcr_back)
+
+    def healthy(self, now, parser):
+        pcr, pts = parser.cum_pcr, parser.video.last
+        if (pts is None or self.pts is None or now - self.progress > 3.5
+                or self.errors != (parser.sync_losses, parser.cc_errors, parser.pcr_back)):
+            self.reset(now, parser)
+            return False
+        if pcr <= self.last_pcr or pts == self.last_pts:
+            return False
+        self.last_pcr, self.last_pts, self.progress = pcr, pts, now
+        self.best = min(self.best, now - pcr)
+        loss = now - pcr - self.best
+        if loss > 3.5:
+            self.reset(now, parser)
+            return False
+        elapsed = now - self.start
+        video = ((pts - self.pts) % (1 << 33)) / 90000
+        return (elapsed >= PROMOTE_S and loss <= 1.0 and pcr - self.pcr >= elapsed * 0.95
+                and elapsed * 0.9 <= video <= pcr - self.pcr + 1.0)
 
 
 class AnalysisTrace:
@@ -2998,7 +3081,7 @@ class AnalysisTrace:
         if sample is None:
             return
         reserve = sample[0]
-        low = reserve <= FAILOVER_RESERVE_S
+        low = reserve <= max(FAILOVER_RESERVE_S, handoff_budget(rot.recovery_s) + 0.5)
         if up.response is None or rot.detached.is_set() or up.force.is_set():
             phase = "handoff"
         elif up.probe is not None:
@@ -3026,7 +3109,8 @@ class AnalysisTrace:
         pending = up.reservoir.in_total - sample[1]
         log(f"failover: sample stream={rot.current} phase={phase} elapsed={dt:.2f}s "
             f"media_in={media - self.media:.2f}s reserve={reserve:.2f}s loss={loss:.2f}s "
-            f"threshold={loss_threshold(reserve):.2f}s input_wait={waited - self.waited:.2f}s "
+            f"threshold={loss_threshold(reserve, rot.recovery_s):.2f}s "
+            f"budget={handoff_budget(rot.recovery_s):.2f}s input_wait={waited - self.waited:.2f}s "
             f"pipe_idle={age} pending_bytes={pending} processing={int(up.processing)} "
             f"check_ms={(now - sampled_at) * 1000:.0f} decision={decision} {up.analysis_check}", stderr=False)
         self.last, self.media, self.waited = now, media, waited
@@ -3037,6 +3121,7 @@ class SwitchingUpstream(Upstream):
 
     probe = None
     analysis_cut = None
+    candidate = None
 
     def recovering(self, now):
         """Give a silent feed's first handoff time to finish, once per gap."""
@@ -3061,6 +3146,7 @@ class SwitchingUpstream(Upstream):
             self.guard.close()
 
     def open_source(self, request):
+        self.candidate = None
         self.guard.admit(self.rotation, self.url)
         if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
             raise AssignmentChanged("input command disconnected")
@@ -3115,15 +3201,26 @@ class SwitchingUpstream(Upstream):
                 raise ValueError("backup has incompatible service or track mapping")
             now = time.monotonic()
             started = self.rotation.recovery_started
+            if started is not None and self.rotation.failed:
+                # React immediately to a slow handoff, ease down after faster ones.
+                self.rotation.recovery_s = max(now - started, (self.rotation.recovery_s or 0) * 0.8)
             elapsed = f" recovery={now - started:.2f}s" if started is not None else ""
             log(f"failover: usable video stream={self.rotation.current} probe_pcr={self.probe.cum_pcr:.2f}s"
                 f"{elapsed}", stderr=False)
             data, self.pending, self.probe = bytes(self.pending), bytearray(), None
             super().pass_on(data)
             self.rotation.needs_probe = False
-            self.rotation.confirmed()
+            if self.rotation.failed:
+                self.candidate = BackupHealth(time.monotonic(), self.parser)
+                log(f"failover: provisional stream {self.rotation.current}, checking {PROMOTE_S:g}s of delivery",
+                    stderr=False)
         else:
             super().pass_on(data)
+            if (self.candidate is not None and self.response is not None
+                    and not self.force.is_set() and not self.stop.is_set()
+                    and self.candidate.healthy(time.monotonic(), self.parser)):
+                self.candidate = None
+                self.rotation.confirmed()
 
     def ingest(self, data):
         super().ingest(data)
@@ -3178,9 +3275,7 @@ class SwitchingUpstream(Upstream):
                 and not self.stop.is_set() and not self.force.is_set()
                 and not self.rotation.detached.is_set() and not self.rotation.external
                 and self.probe is None and not self.processing and not self.reservoir.full
-                # With a small reserve, switch once the missing media
-                # equals what remains. Allow normal gaps of up to 3s.
-                and (shortfall >= loss_threshold(sample[0])
+                and (shortfall >= loss_threshold(sample[0], self.rotation.recovery_s)
                      or (shortfall == 0 and sample[0] <= min(2.0, FAILOVER_RESERVE_S))))
 
     def switch_signal(self, live, *, confirm, shortfall=0.0):
@@ -3196,7 +3291,8 @@ class SwitchingUpstream(Upstream):
                 # Never cut a trickling feed when we already know there is
                 # no distinct backup. The fetcher rechecks order on switch.
                 order, eligible = rot.api.sources(timeout=0.5)
-                if source not in order or not any(url != eligible.get(source) for url in eligible.values()):
+                excluded = {eligible.get(i) for i in [source, *rot.failed]}
+                if source not in order or not any(url not in excluded for url in eligible.values()):
                     self.analysis_check = "check=no_alternative"
                     return False
             state = rot.api.status(timeout=0.5)

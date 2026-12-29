@@ -338,6 +338,96 @@ def trickle(resv, stream, case, monkeypatch):
     return up, api, state
 
 
+@pytest.mark.parametrize(("front", "rate", "expected"), [
+    (20, 1.0, 1.5), (0, 0, 1.5), (35, 1.0, 0), (34, 2, 0.5),
+])
+def test_initial_reserve_is_bounded_and_accounts_for_headstart(resv, stream, trickle, monkeypatch,
+                                                             front, rate, expected):
+    up, api, _ = trickle
+    stream.upstream = up
+    now = 0.0
+    stream.parser.cum_pcr = front
+    monkeypatch.setattr(resv.time, "monotonic", lambda: now)
+
+    def tick(dt):
+        nonlocal now
+        now += dt
+        stream.parser.cum_pcr = front + rate * now
+        return False
+
+    up.stop.wait = Mock(side_effect=tick)
+    stream.build_reserve()
+    assert expected - 0.001 <= now <= expected + 0.051 and now <= 1.5
+    assert up.reservoir.waited == 0
+    api.status.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["stop", "full", "changed", "manual", "detached"])
+def test_initial_fill_never_holds_a_stopped_or_replaced_source(stream, trickle, reason):
+    up, _, _ = trickle
+    stream.upstream = up
+    if reason == "stop":
+        up.stop.set()
+    elif reason == "full":
+        up.reservoir.bytes = 2**32
+    elif reason == "changed":
+        up.force.set()
+    elif reason == "manual":
+        up.rotation.external = True
+    else:
+        up.rotation.detached.set()
+    up.stop.wait = Mock()
+    stream.build_reserve()
+    up.stop.wait.assert_not_called()
+
+
+def test_measured_handoff_increases_time_left_to_switch(resv, trickle):
+    up, _, _ = trickle
+    up.cushion = (10.5, 0)
+    up.rotation.recovery_s = 3
+    assert not up.ready_for_switch(up.response, 4)
+    up.rotation.recovery_s = 9
+    assert up.ready_for_switch(up.response, 4)
+    assert resv.loss_threshold(30, 9) == 12
+    assert resv.loss_threshold(2, 9) < 1
+
+
+@pytest.mark.parametrize("fault", ["trickle", "burst", "no_video", "cc_error", "stall", "clock"])
+def test_provisional_backup_must_keep_delivering(resv, parser, fault):
+    parser.video.last = 0
+    check = resv.BackupHealth(0, parser)
+    for n in range(1, 26):
+        if fault == "stall" and 5 < n < 15:
+            continue
+        parser.cum_pcr = (0.1 if fault == "trickle" else 0.5) * n
+        if fault == "burst":
+            parser.cum_pcr = 30
+        if fault == "clock":
+            parser.cum_pcr = 0
+        if fault != "no_video":
+            parser.video.last = int(parser.cum_pcr * 90000)
+        if fault == "cc_error" and n == 20:
+            parser.cc_errors += 1
+        assert not check.healthy(n / 2, parser)
+
+
+def test_backup_health_allows_normal_bursts_and_timestamp_wrap(resv, parser):
+    parser.video.last = (1 << 33) - 90000
+    check = resv.BackupHealth(0, parser)
+    for n in (3, 6, 9, 12):
+        parser.video.last = (n - 1) * 90000
+        parser.cum_pcr = float(n)
+        assert check.healthy(n, parser) == (n == 12)
+
+
+def test_dont_rotate_to_a_failed_source_during_probation(trickle):
+    up, api, state = trickle
+    up.rotation.failed = [2]
+    api.sources.return_value = ([1, 2, 3], {1: "a", 2: "b", 3: "b"})
+    assert not up.switch_signal(up.response, confirm=True, shortfall=5)
+    api.switch.assert_not_called()
+
+
 @pytest.mark.parametrize(("reserve", "rate", "budget"), [
     (30, 0.2, 4.0), (30, 0, 4.0), (16, 0.2, 4.0), (6, 0.2, 4.0), (16, 0.6, None),
 ])
@@ -367,7 +457,7 @@ def test_input_shortfall_switches_before_client_drain(resv, trickle, monkeypatch
         assert f"cushion_remaining={budget}" in trace
 
 
-def test_tiny_reserve_logs_why_it_emptied_before_switch(resv, trickle, monkeypatch):
+def test_tiny_reserve_switches_while_video_remains(resv, trickle, monkeypatch):
     up, api, state = trickle
     state.update(state="active", cushion_remaining=2.7, clients=[dict(bytes_sent=242, ip_address="private")])
     now = 0.0
@@ -385,13 +475,12 @@ def test_tiny_reserve_logs_why_it_emptied_before_switch(resv, trickle, monkeypat
     up.stop.wait = Mock(side_effect=tick)
     up.watch_analysis()
     lines = Path(resv.LOG_FILE).read_text().splitlines()
-    assert any("reserve=0.00s loss=2.00s threshold=3.00s" in s and "decision=hold" in s for s in lines)
-    assert any("loss=3.00s" in s and "decision=candidate" in s for s in lines)
+    assert any("reserve=1.50s loss=0.50s threshold=0.50s" in s and "decision=candidate" in s for s in lines)
     decision, = (s for s in lines if "decision=switch" in s)
-    assert "media_in=0.00s" in decision and "input_wait=0.50s" in decision
-    assert "pipe_idle=3.50s" in decision and "client_bytes=242" in decision
+    assert "reserve=1.00s" in decision and "input_wait=0.00s" in decision
+    assert "pipe_idle=1.00s" in decision and "client_bytes=242" in decision
     assert "cushion_remaining=2.7" in decision and "private" not in decision
-    assert api.status.call_count == 8  # Six low-reserve checks, then candidate and confirmation.
+    assert api.status.call_count == 3
     assert api.sources.call_count == 1
 
 
@@ -517,6 +606,7 @@ def test_analysis_handles_trickle_before_native_timeout(resv, trickle):
     up.stop.wait = Mock(return_value=False)
     assert up.rotation.advance(up)
     api.save.assert_not_called()
+    state.update(state="active", cushion_remaining=4)
     up.rotation.confirmed()
     api.save.assert_called_once_with([2, 3, 1])
 

@@ -153,11 +153,19 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
                                 return
                             self.wfile.write(media[pos:pos + 188 * 40])
                         return
-                    self.wfile.write(media)
                     if self.path == "/1.ts":
+                        self.wfile.write(media)
                         primary_ready.wait(12)
                     else:
-                        done.wait(20)
+                        # A usable start alone must never change priorities.
+                        # Continue at real time after the initial six seconds.
+                        front = 188 * 9600
+                        self.wfile.write(media[:front])
+                        for pos in range(front, len(media), 188 * 320):
+                            if done.wait(0.20):
+                                return
+                            self.wfile.write(media[pos:pos + 188 * 320])
+                        done.wait(8)
                 finally:
                     with guard:
                         active -= 1
@@ -236,7 +244,12 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
                 with pytest.raises(resv.ProfileUnavailable):
                     contender.claim(server.server_port, 1)
             else:
-                assert changed.wait(16 if trickle else 12), log.read_text()
+                deadline = time.monotonic() + 18
+                while "provisional stream 2" not in log.read_text() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert "provisional stream 2" in log.read_text()
+                assert not changed.wait(10), "promoted before the sustained delivery check"
+                assert changed.wait(8), log.read_text()
                 assert saved == [{"streams": [2, 1]}]
                 if trickle:
                     message = next(line for line in log.read_text().splitlines() if "upstream shortfall" in line)
