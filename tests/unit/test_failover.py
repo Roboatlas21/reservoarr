@@ -521,6 +521,204 @@ def trickle(resv, stream, case, monkeypatch):
     return up, api, state
 
 
+@pytest.fixture
+def startup(resv, trickle, monkeypatch):
+    up, api, state = trickle
+    state.update(state="active", cushion_remaining=3.0)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(resv.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(resv.urllib.request, "urlopen", Mock(return_value=up.response))
+    up.guard = Mock()
+    up.parser.video.last = 0
+    up.parser.cum_pcr = 2.1
+    up.rotation.last_write = 0.0
+    up.last_arrival = 0.0
+
+    def watch(step=None, *, until=12, prefill=0):
+        up.response = up.open_source(None)
+        clock.now = prefill
+
+        def tick(dt):
+            if up.force.is_set() or clock.now >= until:
+                return True
+            clock.now += dt
+            if step:
+                step(clock.now)
+            return False
+
+        up.stop.wait = Mock(side_effect=tick)
+        up.watch_analysis()
+        api.save.assert_not_called()
+        return Path(resv.LOG_FILE).read_text()
+
+    return up, state, clock, watch
+
+
+def test_startup_cold_burst_recovers_without_rotation(resv, startup):
+    up, _, _, watch = startup
+    assert (resv.STARTUP_WINDOW_S, resv.STARTUP_RECOVERY_S) == (10, 3)
+    up.rotation.last_write = 3.17
+
+    def refill(now):
+        if now >= 7:
+            up.parser.cum_pcr = 2.1 + 8 * (now - 6.8)
+            up.rotation.last_write = now
+
+    trace = watch(refill, prefill=3)
+    assert trace.count("reason=defer ") == 1
+    assert "reason=recovered" in trace and "decision=startup_defer" in trace
+    assert "decision=switch" not in trace
+    resv.abort_read.assert_not_called()
+    assert up.startup is None
+
+
+@pytest.mark.parametrize(("window", "grace", "prefill", "expected", "reason"), [
+    (10, 3, 0, 4.5, "recovery_elapsed"),
+    (10, 1, 0, 2.5, "recovery_elapsed"),
+    (4, 3, 2, 4, "window_elapsed"),
+    (2, 3, 2, 3.5, "window_elapsed"),
+    (10, 0, 0, 1.5, None),
+    (0, 3, 0, 1.5, None),
+])
+def test_startup_deadline_never_slides(resv, startup, monkeypatch, window, grace, prefill, expected, reason):
+    up, _, clock, watch = startup
+    monkeypatch.setattr(resv, "STARTUP_WINDOW_S", window)
+    monkeypatch.setattr(resv, "STARTUP_RECOVERY_S", grace)
+
+    def trickling(now):
+        up.last_arrival = up.rotation.last_write = now
+
+    trace = watch(trickling, prefill=prefill)
+    assert clock.now == expected
+    assert "decision=switch" in trace
+    if reason:
+        assert f"reason={reason}" in trace
+    else:
+        assert "failover: startup " not in trace
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+def test_startup_uses_last_output_for_timeout_even_when_input_continues(resv, startup):
+    up, _, clock, watch = startup
+    up.rotation.last_write = 0.12
+    up.parser.video.pid = 123
+    trace = watch(lambda now: setattr(up, "last_arrival", now))
+    assert "reason=output_idle" in trace
+    assert clock.now == pytest.approx(4.62)  # includes half a second to finish a packet
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+@pytest.mark.parametrize("problem", ["no_video", "no_output", "buffering", "empty_downstream"])
+def test_startup_bypasses_deferral_on_confirmed_trouble(resv, startup, problem):
+    up, state, clock, watch = startup
+    if problem == "no_video":
+        up.parser.video.last = None
+    elif problem == "no_output":
+        up.rotation.last_write = None
+    else:
+        state.update(state="buffering", cushion_remaining=0)
+        if problem == "empty_downstream":
+            up.parser.cum_pcr = 0
+    trace = watch()
+    assert "reason=defer" not in trace
+    assert clock.now == (1 if problem == "empty_downstream" else 1.5)
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+def test_startup_new_buffering_report_ends_grace_immediately(resv, startup):
+    up, state, clock, watch = startup
+
+    def buffering(now):
+        if now >= 2:
+            state.update(state="buffering", cushion_remaining=0)
+
+    trace = watch(buffering)
+    assert "reason=defer" in trace and "reason=buffering" in trace
+    assert clock.now == 2
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+def test_startup_latches_usable_reserve_between_polls(resv, startup):
+    up, _, clock, watch = startup
+
+    def peak(now):
+        if now == 0.5:
+            level = SimpleNamespace(released_s=2, cush=7.99)
+            up.startup.measure(level, 0)
+            assert not up.startup.filled  # three seconds still promised to the player
+            level.cush = 8
+            up.startup.measure(level, 0)
+            level.cush = 0
+            up.startup.measure(level, 0)
+
+    trace = watch(peak)
+    assert "reason=reserve_ready" in trace and "reason=defer" not in trace
+    assert clock.now == 1.5
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+def test_startup_recovery_cannot_buy_a_second_allowance(resv, startup):
+    up, _, clock, watch = startup
+
+    def partial_recovery(now):
+        if now == 2:
+            up.parser.cum_pcr += 2
+
+    trace = watch(partial_recovery)
+    assert trace.count("reason=defer ") == 1 and "reason=recovered" in trace
+    assert clock.now == 3
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+@pytest.mark.parametrize("failed_open", [True, False])
+def test_startup_never_rearms_on_a_second_attempt(resv, startup, failed_open):
+    up, _, _, _ = startup
+    if failed_open:
+        resv.urllib.request.urlopen.side_effect = OSError
+        with pytest.raises(OSError):
+            up.open_source(None)
+        resv.urllib.request.urlopen.side_effect = None
+    else:
+        up.open_source(None)
+        assert up.startup is not None
+    up.open_source(None)
+    assert up.startup is None
+
+
+@pytest.mark.parametrize("change", ["burst", "viewer", "alternative", "status_unavailable"])
+def test_startup_rechecks_before_releasing_a_deferred_cut(resv, startup, change):
+    up, state, clock, watch = startup
+    api = up.rotation.api
+
+    def status(**kwargs):
+        if clock.now >= 2.5:
+            if change == "burst":
+                up.parser.cum_pcr += 5
+            elif change == "viewer":
+                state["client_count"] = 0
+            elif change == "status_unavailable":
+                raise OSError
+        return state
+
+    def advance(now):
+        up.rotation.last_write = now
+        if now >= 2.5 and change == "alternative":
+            api.sources.return_value = ([1], {1: "a"})
+
+    api.status.side_effect = status
+    trace = watch(advance, until=6)
+    assert "reason=defer" in trace
+    assert "decision=switch" not in trace
+    resv.abort_read.assert_not_called()
+
+
+def test_startup_keeps_independent_stall_watchdog(resv, startup):
+    up, _, clock, _ = startup
+    up.open_source(None)
+    clock.now = resv.FAILOVER_MIN_S
+    assert up.startup is not None and up.stalled(clock.now)
+
+
 def test_no_extra_startup_wait_by_default(resv, stream, trickle):
     up, _, _ = trickle
     stream.upstream = up

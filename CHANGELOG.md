@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.16.0] — 2026-12-29
+
+- Give the first feed one chance to recover from a delayed startup burst while playback continues. The default 10-second window ends at five seconds of usable reserve. The default recovery allowance is three seconds.
+- Expose both limits in the plugin. Zero in either field disables startup protection. Regenerate the profile after changing the settings.
+- Log each deferral and the reason protection ends. Keep buffering, failed connections, content checks and the independent stall watchdog on their existing paths.
+
 ## [6.15.1] — 2026-12-29
 
 - Recheck provider delivery immediately after the final Dispatcharr lookups. A catch-up burst can cancel the pending switch even if the pacer has already measured the new data.

@@ -204,6 +204,8 @@ PROMOTE_GAP_S = env_num("RESV_PROMOTE_GAP_S", 8.0, above=True)
 PROMOTE_RECOVERY_MS = env_num("RESV_PROMOTE_RECOVERY_MS", 2000, int)
 PROMOTE_DEFICIT_MS = min(PROMOTE_RECOVERY_MS, env_num("RESV_PROMOTE_DEFICIT_MS", 300, int))
 PROMOTE_DECLINES = env_num("RESV_PROMOTE_DECLINES", 4, int, low=1)
+STARTUP_WINDOW_S = min(30, env_num("RESV_STARTUP_WINDOW_S", 10, int))
+STARTUP_RECOVERY_S = min(4, env_num("RESV_STARTUP_RECOVERY_S", 3, int))
 # The failover plugin supplies the defaults. Existing hand-written profiles
 # keep their previous behaviour until they explicitly enable each check.
 SILENCE_S = env_num("RESV_SILENCE_S", 0, int)
@@ -1557,6 +1559,7 @@ class Upstream:
 
     rotation = None
     cushion = None
+    startup = None
 
     def __init__(self, url, ua, reservoir, parser, stop):
         self.url = url
@@ -2653,6 +2656,9 @@ class Stream:
             # leave this estimate behind while the fetcher keeps filling the buffer.
             received = self.upstream.parsed_total
             level = pacer.measure(released_total)
+            startup = self.upstream.startup
+            if startup is not None:
+                startup.measure(level, self.start_s)
             self.upstream.cushion = (level.cush, received, time.monotonic())
             if d:
                 pacer.pace(len(d), level)
@@ -3531,6 +3537,72 @@ def signal_content_cut(data, video_pid, audio_pid):
     return bytes(markers) + data
 
 
+class StartupProtection:
+    """One opportunity for the original source to catch up while playback continues."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.deferred = None
+        self.previous_loss = None
+        self.filled = False
+
+    def measure(self, level, start_s):
+        # Latch even a short peak between polls. The unpaced head start
+        # is already promised to the player, so it cannot count as reserve.
+        if level.released_s is not None:
+            remaining = max(0.0, HEADSTART_S - (level.released_s - start_s))
+            if level.cush - remaining >= 5.0:
+                self.filled = True
+
+    def next_poll(self, last_write):
+        if self.deferred is None:
+            return 0.5
+        deadline = min(self.started + STARTUP_WINDOW_S, self.deferred + STARTUP_RECOVERY_S,
+                       last_write + 4.0)
+        return max(0.05, min(0.5, deadline - time.monotonic()))
+
+    def observe(self, up, loss, *, confirmed=False):
+        """End permanently on the first limit, even between switch decisions."""
+        now = time.monotonic()
+        age = now - self.started
+        reserve = up.cushion[0] if up.cushion else 0.0
+        last = up.rotation.last_write
+        idle = None if last is None else max(0.0, now - last)
+        held = 0 if self.deferred is None else now - self.deferred
+        if self.filled:
+            reason = "reserve_ready"
+        elif self.previous_loss is not None and loss <= self.previous_loss + 0.01:
+            reason = "recovered"
+        elif age >= STARTUP_WINDOW_S:
+            reason = "window_elapsed"
+        elif self.deferred is not None and held >= STARTUP_RECOVERY_S:
+            reason = "recovery_elapsed"
+        elif confirmed and not up.dispatch_active:
+            reason = "buffering"
+        elif confirmed and (up.parser.video.last is None or idle is None):
+            reason = "no_video_output"
+        elif idle is not None and idle >= 4.0:
+            reason = "output_idle"
+        elif not confirmed:
+            return False
+        else:
+            # Keep half a second for the last packet and another half for
+            # jitter before Dispatcharr's five-second timeout. Never slide
+            # the recovery deadline forward on another confirmation.
+            self.previous_loss = loss
+            if self.deferred is not None:
+                return True
+            self.deferred = now
+            reason = "defer"
+        if reason != "defer":
+            up.startup = None
+        pipe = "n/a" if idle is None else f"{idle:.2f}s"
+        log(f"failover: startup stream={up.rotation.current} reason={reason} "
+            f"age={age:.2f}s held={held:.2f}s reserve={reserve:.2f}s loss={loss:.2f}s pipe_idle={pipe}",
+            stderr=False)
+        return reason == "defer"
+
+
 class SwitchingUpstream(Upstream):
     """The only media reader. Keep unverified replacement bytes out of the reservoir."""
 
@@ -3541,6 +3613,7 @@ class SwitchingUpstream(Upstream):
     content_cut = None
     promotion_hold = None
     mark_content_seam = False
+    initial_open = True
 
     def drain(self, r):
         # Never compare different sources, including retries of the same URL.
@@ -3621,6 +3694,10 @@ class SwitchingUpstream(Upstream):
             self.guard.close()
 
     def open_source(self, request):
+        # Include connection and prefill time. A failed open, retry or
+        # replacement never receives another startup allowance.
+        self.startup = StartupProtection() if self.initial_open and STARTUP_WINDOW_S and STARTUP_RECOVERY_S else None
+        self.initial_open = False
         self.candidate = None
         self.guard.admit(self.rotation, self.url)
         if self.stop.is_set() or self.rotation.detached.is_set() or self.rotation.external:
@@ -3780,6 +3857,7 @@ class SwitchingUpstream(Upstream):
                     self.analysis_check = "check=no_alternative"
                     return False
             state = rot.api.status(timeout=STATUS_TIMEOUT_S)
+            self.dispatch_active = state.get("state") == "active"
             self.analysis_check = "check=status " + dispatch_snapshot(state)
             left = state.get("cushion_remaining")
             empty = type(left) in (int, float) and left == 0 and state.get("state") == "buffering"
@@ -3799,10 +3877,15 @@ class SwitchingUpstream(Upstream):
         history = deque()
         trace = AnalysisTrace(self)
         previous = None
-        while not self.stop.wait(0.5):
+        poll = 0.5
+        while not self.stop.wait(poll):
+            poll = 0.5
             live = self.response
             now = time.monotonic()
             loss = self.input_shortfall(live, history, now)
+            startup = self.startup
+            if startup is not None:
+                startup.observe(self, loss)
             early = loss > 0 and self.ready_for_switch(live, loss)
             shortfall = loss if early else 0.0
             prior, previous = previous, None
@@ -3827,8 +3910,15 @@ class SwitchingUpstream(Upstream):
                     shortfall = loss = self.input_shortfall(live, history, time.monotonic())
                 recovered = early and loss <= prior[2] + 0.01
                 switch = not recovered and self.ready_for_switch(live, shortfall)
-                if switch:
+                startup = self.startup
+                defer = switch and startup is not None and startup.observe(self, loss, confirmed=True)
+                if switch and not defer:
                     self.analysis_cut = live
+            if defer:
+                previous = (live, early, loss)
+                poll = startup.next_poll(self.rotation.last_write)
+                trace.record(now, loss, "startup_defer")
+                continue
             if not switch:
                 self.analysis_check = "check=loss_recovered" if recovered else "check=state_changed"
                 trace.record(now, loss, "cancel")
@@ -4215,7 +4305,8 @@ def serve_channel(listener, channel):
     os.close(writer)
     log(f"failover: worker {os.getpid()} serving channel {channel} stream={rotation.current} "
         f"target={TARGET_S:g}s extra_wait={RESERVE_WAIT_S:g}s floor={FLOOR:g}x headstart={HEADSTART_S:g}s "
-        f"loss_limit={FAILOVER_MIN_S:g}s low_reserve={FAILOVER_RESERVE_S:g}s")
+        f"loss_limit={FAILOVER_MIN_S:g}s low_reserve={FAILOVER_RESERVE_S:g}s "
+        f"startup_window={STARTUP_WINDOW_S}s startup_recovery={STARTUP_RECOVERY_S}s")
     threading.Thread(target=relay_bridges, args=(listener, link, reader, stream, rotation), daemon=True).start()
     try:
         stream.run()

@@ -41,6 +41,8 @@ Two switches control the analysis cost when automatic failover is enabled. Both 
 | Refill tolerance (milliseconds) | 2000 | `RESV_PROMOTE_RECOVERY_MS` | How close to the best recent delivery level a refill must come to count. Choose 0 to 3000 ms. |
 | Maximum deficit at promotion (milliseconds) | 300 | `RESV_PROMOTE_DEFICIT_MS` | Require this much or less outstanding loss before saving, from zero to the refill tolerance. |
 | Consecutive falling peaks blocking promotion | 4 | `RESV_PROMOTE_DECLINES` | Block promotion after 1 to 30 successive drops in refill peaks until a peak holds steady or rises. |
+| Startup protection window (seconds) | 10 | `RESV_STARTUP_WINDOW_S` | First 0 to 30 seconds of a fresh tune. Protection ends early at five seconds of usable reserve. |
+| Startup recovery allowance (seconds) | 3 | `RESV_STARTUP_RECOVERY_S` | Allow 0 to 4 seconds for the first confirmed slowdown to recover within the window. Zero in either field disables protection. |
 
 Turning a switch off writes zero for its duration variables in the generated command. The plugin retains the configured values for the next time you turn it on. Set minimum height to zero to remove the promotion floor.
 
@@ -51,7 +53,7 @@ The checks sample pictures. A change between keyframes can be missed, long keyfr
 For custom settings, the equivalent manual profile uses command `/usr/bin/env`. The following example uses a 60-second target, a 12-second dry exit, AAC and audio gap filling.
 
 ```text
-RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_SILENCE_S=20 RESV_BLACK_S=10 RESV_FROZEN_S=20 RESV_QUIET_DB=55 RESV_PROMOTE_HEIGHT=540 RESV_PROMOTE_S=30 RESV_PROMOTE_REFILLS=4 RESV_PROMOTE_GAP_S=8 RESV_PROMOTE_RECOVERY_MS=2000 RESV_PROMOTE_DEFICIT_MS=300 RESV_PROMOTE_DECLINES=4 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
+RESV_FAILOVER=1 RESV_CHANNEL_ID={channelId} RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key RESV_RESERVE_WAIT_S=0 RESV_SILENCE_S=20 RESV_BLACK_S=10 RESV_FROZEN_S=20 RESV_QUIET_DB=55 RESV_PROMOTE_HEIGHT=540 RESV_PROMOTE_S=30 RESV_PROMOTE_REFILLS=4 RESV_PROMOTE_GAP_S=8 RESV_PROMOTE_RECOVERY_MS=2000 RESV_PROMOTE_DEFICIT_MS=300 RESV_PROMOTE_DECLINES=4 RESV_STARTUP_WINDOW_S=10 RESV_STARTUP_RECOVERY_S=3 RESV_TARGET_S=60 RESV_DRY_EXIT_S=12 RESV_AUDIO_CODEC=aac RESV_AUDIO_FILL_GAPS=1 RESV_LOG_DIR=/data/reservoarr_failover/logs /data/reservoarr_failover/reservoarr.py {streamUrl} {userAgent}
 ```
 
 | Profile option | Default | Meaning |
@@ -97,6 +99,14 @@ The worker initially budgets six seconds for a handoff and 1.5 seconds for obser
 
 The shortfall must still be growing on a second observation. The worker checks the viewer, session, source and availability of a distinct alternative through the local API. It measures the shortfall again after those lookups. If a burst has caught up or the shortfall is no longer growing, the switch is canceled. A healthy client buffer is expected. The old feed gets up to half a second to finish a video packet before the connection closes. Buffered video continues playing while the normal fetcher opens and verifies the backup.
 
+### First burst on a new tune
+
+A provider can send enough video to start playback, pause briefly, then send a larger batch. For the first 10 seconds, including connection and prefill, the worker can defer one confirmed slowdown for up to three seconds. Playback continues throughout. This is independent of **Extra startup wait**. Once the reserve has reached five seconds beyond the unpaced head start, protection ends for this tune.
+
+The worker requires video timestamps, output to Dispatcharr and an active session. If delivery catches up or stops losing ground, it cancels the switch. If the shortfall keeps growing, the worker rechecks the source, viewer and alternatives before cutting over. Repeated checks cannot extend the allowance. The window and four seconds without output both cap the allowance to leave time for the final video packet. Local API delays can still affect timing.
+
+A buffering report bypasses the allowance. Disconnects, bad content and the independent stall watchdog keep their usual handling. Retries and backup feeds get no new window. Set either startup field to zero to disable protection, then save and run **Generate Stream Profile**.
+
 ## Fallbacks
 
 If the provider clock is unavailable, silence and connection checks still apply. Dispatcharr measures the paced output downstream of the reservoir. When at most two seconds remain locally, two consecutive reports of `state=buffering` and `cushion_remaining=0` can also trigger a switch. Missing reports leave the upstream checks in place.
@@ -111,6 +121,7 @@ The worker line records the initial stream, reserve target, pacing floor, head s
 
 `failover: sample` records the decisions from the existing half-second watcher. It logs more frequently at startup, when the reserve runs low and during a handoff. Steady feeds normally get one sample every 15 seconds. The log uses the same local API checks as the switcher.
 
+- `failover: startup` records the stream, tune age, time held, reserve, shortfall and output idle time. `reason=defer` starts the allowance and `decision=startup_defer` marks each deferred decision. `recovered` or `reserve_ready` ends protection after a recovery or a full first burst. `window_elapsed`, `recovery_elapsed`, `buffering`, `no_video_output` and `output_idle` explain the other exits. Look for a subsequent `decision=switch` to confirm a cutover request.
 - Compare `media_in` (incoming program clock advance) with `elapsed` (wall time). Both cover the period since the last sample line. The clock can be unavailable during startup and source changes.
 - Compare `reserve`, `budget`, `loss` and `threshold`. The deficit resets on a new connection. `candidate` needs another observation before `switch`. `hold` can include a local guard or an unsuccessful status check.
 - `usable video` records a compatible start and measured recovery time. `provisional stream` marks the start of the delivery check. Only `promoted stream` confirms the new saved order.

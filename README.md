@@ -12,7 +12,10 @@ Enable **Automatic stream failover** before generating the profile
 to switch between sources. The worker watches incoming media while the reserve plays.
 Dispatcharr's Advanced Stream Analysis provides a secondary warning when available.
 Set **Extra startup wait (seconds)** to Off (default) or 0.5–2 seconds, then save and generate the profile.
-Off keeps the normal prefill without waiting for the buffer target. The worker uses measured handoff times
+Off keeps the normal prefill without waiting for the buffer target. During the first 10 seconds, startup
+protection gives a confirmed slowdown up to three seconds to recover while playback continues. Protection
+ends at five seconds of usable reserve. Set either startup protection threshold to zero to disable it.
+The worker uses measured handoff times
 to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
 and by default must show at least 30 seconds of sustained delivery with four refills before it becomes
 the first choice for the next tune. The plugin exposes the promotion thresholds. Save and run

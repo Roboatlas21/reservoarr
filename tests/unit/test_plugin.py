@@ -384,7 +384,8 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
         "RESV_API_KEY_FILE=/data/reservoarr_failover/dispatcharr.key", "RESV_RESERVE_WAIT_S=0",
         "RESV_SILENCE_S=20", "RESV_BLACK_S=10", "RESV_FROZEN_S=20", "RESV_QUIET_DB=55",
         "RESV_PROMOTE_HEIGHT=540", "RESV_PROMOTE_S=30", "RESV_PROMOTE_REFILLS=4", "RESV_PROMOTE_GAP_S=8",
-        "RESV_PROMOTE_RECOVERY_MS=2000", "RESV_PROMOTE_DEFICIT_MS=300", "RESV_PROMOTE_DECLINES=4", *expected,
+        "RESV_PROMOTE_RECOVERY_MS=2000", "RESV_PROMOTE_DEFICIT_MS=300", "RESV_PROMOTE_DECLINES=4",
+        "RESV_STARTUP_WINDOW_S=10", "RESV_STARTUP_RECOVERY_S=3", *expected,
     ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
     assert box.profiles == [profile]
@@ -423,7 +424,7 @@ def test_content_profile_settings(box):
     key.chmod(0o600)
     settings = dict(silence_s=31, black_s="0", frozen_s=35, quiet_db=67, promote_height=720, promote_s=45,
                     promote_refills=7, promote_gap_s=9, promote_recovery_ms="800", promote_deficit_ms=250,
-                    promote_declines=3)
+                    promote_declines=3, startup_window_s="15", startup_recovery_s=2)
     assert settings.keys() <= {f["id"] for f in plugin.fields if f["type"] == "number"}
     run(plugin, "generate_profile", automatic_failover=True, **settings)
     old = box.profiles[0].parameters
@@ -432,13 +433,31 @@ def test_content_profile_settings(box):
     for field, value in (("silence_s", 0), ("black_s", None), ("black_s", -1), ("quiet_db", False),
                          ("promote_height", "540 RESV_TARGET_S=1"), ("frozen_s", 2.5), ("promote_s", 4),
                          ("promote_refills", 0), ("promote_gap_s", 31), ("promote_recovery_ms", 3001),
-                         ("promote_deficit_ms", -1), ("promote_declines", False)):
+                         ("promote_deficit_ms", -1), ("promote_declines", False),
+                         ("startup_window_s", 31), ("startup_recovery_s", 5), ("startup_recovery_s", -1)):
         with pytest.raises(RuntimeError, match="whole number"):
             run(plugin, "generate_profile", automatic_failover=True, **{field: value})
         assert box.profiles[0].parameters == old
     with pytest.raises(RuntimeError, match="refill tolerance"):
         run(plugin, "generate_profile", automatic_failover=True, promote_recovery_ms=100, promote_deficit_ms=200)
     assert box.profiles[0].parameters == old
+
+
+@pytest.mark.parametrize("window, recovery", [(0, 3), (10, 0), (30, 4)])
+def test_startup_protection_settings_preserve_tune_wait(box, window, recovery):
+    plugin = box.load()
+    key = box.dir / "dispatcharr.key"
+    key.write_text("test-value")
+    key.chmod(0o600)
+    fields = {f["id"]: f for f in plugin.fields}
+    assert fields["startup_window_s"]["default"] == 10
+    assert fields["startup_recovery_s"]["default"] == 3
+    run(plugin, "generate_profile", automatic_failover=True, startup_window_s=window, startup_recovery_s=recovery)
+    profile, = box.profiles
+    args = shlex.split(profile.parameters)
+    assert "RESV_RESERVE_WAIT_S=0" in args
+    assert f"RESV_STARTUP_WINDOW_S={window}" in args
+    assert f"RESV_STARTUP_RECOVERY_S={recovery}" in args
 
 
 @pytest.mark.parametrize("failover", [True, False])

@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.15.1"
+    version = "6.16.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -67,7 +67,13 @@ class Plugin:
         ("promote_deficit_ms", "Maximum deficit at promotion (milliseconds)", 300, range(3001),
          "Require this much or less outstanding loss before saving. Cannot exceed the refill tolerance."),
         ("promote_declines", "Consecutive falling peaks blocking promotion", 4, range(1, 31),
-         "Hold promotion after 1 to 30 successively lower refill peaks. "
+         "Hold promotion after 1 to 30 successively lower refill peaks."),
+        ("startup_window_s", "Startup protection window (seconds)", 10, range(31),
+         "Allow a slow first burst to recover during the first 0 to 30 seconds of a tune. "
+         "Ends at 5 seconds of usable reserve. Zero disables startup protection."),
+        ("startup_recovery_s", "Startup recovery allowance (seconds)", 3, range(5),
+         "Allow 0 to 4 seconds once for a confirmed slowdown while video is playing. "
+         "This adds no tune delay. Zero disables startup protection. "
          "Save and run Generate Stream Profile to apply these automatic failover settings."),
     )
     reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",
