@@ -323,7 +323,7 @@ def test_abrupt_handoff_decodes_only_complete_matching_pictures(resv, synth_ts):
     def pictures(ts):
         raw = subprocess.check_output([
             resv.FFMPEG_BIN, "-v", "error", "-xerror", "-i", "pipe:0", "-an",
-            "-fps_mode", "passthrough", "-f", "framemd5", "pipe:1",
+            "-fps_mode", "passthrough", "-enc_time_base:v", "1:90000", "-f", "framemd5", "pipe:1",
         ], input=ts)
         return [line.split(b",")[-1] for line in raw.splitlines() if not line.startswith(b"#")]
 

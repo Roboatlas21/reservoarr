@@ -1644,3 +1644,78 @@ def test_early_trickle_requires_continuous_slow_input_and_falling_reserve(trickl
         up.cushion = ((8 if pattern == "ample" else 5.8) - (0 if pattern == "flat" else .4 * t), 0, t)
         up.input_shortfall(up.response, history, t)
     assert not up.trickling
+
+
+def test_sportsnet_one_weak_start_counts_actual_connection_polls(resv, startup):
+    up, state, clock, watch = startup
+    losses = [0, 0, .01, .22, .43, .65, .76, .87, .98, 1.13]
+
+    def tick(now):
+        state["state"] = "connecting" if now < 7.5 else "active"
+        loss = losses[min(int(2 * (now - 3.5)), 9)]
+        up.rotation.last_write = now
+        up.parser.cum_pcr = now - loss
+        up.parser.video.last = round(up.parser.cum_pcr * 90000)
+
+    trace = watch(tick, prefill=3)
+    assert clock.now == 8
+    assert "reason=weak_start" in trace and "connecting_polls=3" in trace
+    assert "loss_growth_ms=1120" in trace and "reason=defer" not in trace
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+@pytest.mark.parametrize("mode", [
+    "normal_tune", "one_connecting_poll", "inactive", "missing_backup", "wrong_session",
+    "disabled", "lower_loss", "longer_window", "higher_loss_limit", "more_polls",
+    "no_video_progress", "no_transport_progress", "recent_catchup", "usable_reserve",
+])
+def test_weak_start_needs_verified_sustained_loss(resv, startup, mode, monkeypatch):
+    up, state, _, watch = startup
+    if mode == "missing_backup":
+        up.rotation.api.sources.return_value = ([1, 2], {1: "a", 2: "a"})
+    for option, key, value in [("disabled", "STARTUP_WEAK_MS", 0), ("longer_window", "STARTUP_WEAK_MS", 6000),
+                               ("higher_loss_limit", "STARTUP_WEAK_LOSS_MS", 2000),
+                               ("more_polls", "STARTUP_WEAK_POLLS", 9)]:
+        if mode == option:
+            monkeypatch.setattr(resv, key, value)
+
+    def tick(now):
+        active = {"normal_tune": 0, "one_connecting_poll": 3, "inactive": 10}.get(mode, 4)
+        state["state"] = "connecting" if now < active else "active"
+        state["started_at"] = 9 if mode == "wrong_session" and now < active else 10
+        up.rotation.last_write = now
+        rate = {"lower_loss": .82, "no_transport_progress": 0}.get(mode, .71)
+        gain = .35 if mode == "recent_catchup" and now >= 3.5 else 0
+        up.parser.cum_pcr = 2 + now * rate + gain
+        if mode != "no_video_progress":
+            up.parser.video.last = round(up.parser.cum_pcr * 90000)
+        if mode == "usable_reserve" and now == 3:
+            up.cushion = (.3, 0, now)
+            up.startup.measure(SimpleNamespace(released_s=6, cush=.3), 0)
+        elif mode == "usable_reserve":
+            up.cushion = (0, 0, now)
+            up.startup.measure(SimpleNamespace(released_s=6, cush=0), 0)
+
+    trace = watch(tick, until=5)
+    assert "reason=weak_start" not in trace and "decision=switch" not in trace
+    resv.abort_read.assert_not_called()
+
+
+def test_tsn1_late_refill_keeps_normal_grace_without_slow_connection(resv, startup):
+    up, state, _, watch = startup
+
+    def tick(now):
+        state["state"] = "active" if now >= 3 else "connecting"
+        up.rotation.last_write = now
+        up.parser.cum_pcr = 1 + now * .71
+        if now >= 7:
+            up.parser.cum_pcr += 20
+            up.cushion = (19, 0, now)
+            if up.startup:
+                up.startup.measure(SimpleNamespace(released_s=5, cush=19), 0)
+        up.parser.video.last = round(90000 * up.parser.cum_pcr)
+
+    trace = watch(tick, prefill=1.5, until=8)
+    assert "reason=defer" in trace and "reason=reserve_ready" in trace
+    assert "reason=weak_start" not in trace and "decision=switch" not in trace
+    resv.abort_read.assert_not_called()

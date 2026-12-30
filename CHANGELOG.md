@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.23.0] — 2026-12-30
+
+- Count sustained delivery loss while Dispatcharr connects. A weak start can skip recovery grace only after an active viewer, continuing loss and an eligible backup are confirmed. Preserve the existing prefill and recovery path for bursty starts.
+- Check video timestamps after an accepted handoff. Repair an isolated keyframe presentation timestamp when the decode clock and two following pictures agree. Finish reordered pictures within the existing cutover deadline. Preserve normal source delays and audio.
+- Expose the observation and repair limits in the failover plugin. Log the evidence and repair outcome. Generate the stream profile again after saving changes.
+
 ## [6.22.0] — 2026-12-30
 
 - Protect automatic handoffs against truncated video. Finish a planned cut at a video PES boundary, discard an unconfirmed tail on a broken connection, and join the backup at its validated random access point with fresh tables and whole audio packets.

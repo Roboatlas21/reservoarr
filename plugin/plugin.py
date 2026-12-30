@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.22.0"
+    version = "6.23.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -119,8 +119,24 @@ class Plugin:
         ("startup_idle_ms", "Maximum output or media idle time during extension (milliseconds)", 1500, range(100, 3001),
          "End the extension after this much time without output or advancing media. Choose 100 to 3000 ms."),
         ("startup_rate_pct", "Minimum media rate during extension (percent)", 50, range(1, 101),
-         "Require video and transport clocks to advance at 1 to 100 percent of real time over roughly three seconds. "
-         "Save and run Generate Stream Profile to apply these automatic failover settings."),
+         "Require video and transport clocks to advance at 1 to 100 percent of real time over roughly three seconds."),
+        ("startup_weak_ms", "Weak startup observation (milliseconds)", 3500, range(0, 10001),
+         "Count sustained slow delivery during connection. Zero disables this early switch. Use 2,000 to 10,000 ms when enabled."),
+        ("startup_weak_reserve_ms", "Maximum usable reserve for a weak start (milliseconds)", 250, range(0, 1001),
+         "Keep normal startup protection if usable reserve exceeds this level."),
+        ("startup_weak_loss_ms", "Minimum increase in startup shortfall (milliseconds)", 750, range(100, 5001),
+         "Require this much additional delivery shortfall across the observation period."),
+        ("startup_weak_gain_ms", "Startup catch-up that resets the observation (milliseconds)", 100, range(10, 1001),
+         "Restart the weak-start observation if the feed catches up by this much."),
+        ("startup_weak_polls", "Minimum slow polls while connecting", 2, range(2, 11),
+         "Require matching provider shortfalls while Dispatcharr is connecting. Switching still requires an active viewer and confirmation."),
+        ("handoff_pts_ms", "Maximum video timestamp skew at handoff (milliseconds)", 2000, range(0, 30001),
+         "Check the gap between presentation and decode timestamps on a replacement keyframe. Zero disables repair. Use at least 250 ms when enabled."),
+        ("handoff_wait_ms", "Handoff timestamp confirmation limit (milliseconds)", 250, range(25, 501),
+         "Only a suspect replacement keyframe can wait for two following frames. Pass it through unchanged if confirmation takes too long."),
+        ("handoff_reorder_ms", "Maximum picture reordering at cutover (milliseconds)", 100, range(0, 251),
+         "Finish pictures scheduled before a reference frame within the existing switch deadline. Zero disables this check. "
+         "Save and run Generate Stream Profile to apply these settings."),
     )
     reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",
                             "1.5": "1.5 seconds", "2": "2 seconds"}
@@ -428,6 +444,10 @@ class Plugin:
             raise ValueError("Log-only minimum loss allowance cannot exceed the maximum allowance.")
         if 0 < thresholds["promote_shadow_s"] < 5:
             raise ValueError("Log-only reserve history requires at least 5 seconds or zero to disable it.")
+        if 0 < thresholds["startup_weak_ms"] < 2000:
+            raise ValueError("Weak startup observation requires at least 2000 ms or zero to disable it.")
+        if 0 < thresholds["handoff_pts_ms"] < 250:
+            raise ValueError("Handoff timestamp skew requires at least 250 ms or zero to disable repair.")
         if video and not (thresholds["black_s"] or thresholds["frozen_s"]):
             raise ValueError("Choose a positive black or frozen duration, or turn video detection off.")
         key = Path(self.dst_dir) / "dispatcharr.key"

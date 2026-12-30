@@ -16,8 +16,11 @@ Off keeps the normal prefill without waiting for the buffer target. A confirmed 
 gets an initial three seconds to recover during the first ten seconds. While output and both media
 clocks keep progressing, that allowance can extend to 20 seconds from tune. It ends early at five
 seconds of usable reserve. Set the adaptive limit to zero to keep just the initial allowance.
-The worker uses measured handoff times
-to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
+A persistently weak connection can use the time already spent losing ground during startup.
+The worker still confirms a viewer and a distinct backup before switching. At handoff, it
+checks for an isolated stale video timestamp and preserves natural delays between feeds.
+See [video timing](docs/FAILOVER.md#video-timing-at-a-handoff) for the limits and log messages.
+The worker uses measured handoff times to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
 and by default must show at least 30 seconds of sustained delivery with four refills before it becomes
 the first choice for the next tune. Normal promotion allows a delivery deficit up to 500 ms and
 an estimated reserve loss up to 300 ms per 30 seconds, measured across refill peaks.

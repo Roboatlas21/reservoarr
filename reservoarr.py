@@ -67,6 +67,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from itertools import pairwise
 from typing import NamedTuple
 
 if len(sys.argv) < 2 or not sys.argv[1].strip():
@@ -226,6 +227,18 @@ STARTUP_RECOVERY_S = min(4, env_num("RESV_STARTUP_RECOVERY_S", 3, int))
 STARTUP_ADAPTIVE_S = min(30, env_num("RESV_STARTUP_ADAPTIVE_S", 20, int))
 STARTUP_IDLE_MS = min(3000, env_num("RESV_STARTUP_IDLE_MS", 1500, int, low=100))
 STARTUP_RATE_PCT = min(100, env_num("RESV_STARTUP_RATE_PCT", 50, int, low=1))
+STARTUP_WEAK_MS = min(10000, env_num("RESV_STARTUP_WEAK_MS", 3500, int))
+STARTUP_WEAK_RESERVE_MS = min(1000, env_num("RESV_STARTUP_WEAK_RESERVE_MS", 250, int))
+STARTUP_WEAK_LOSS_MS = min(5000, env_num("RESV_STARTUP_WEAK_LOSS_MS", 750, int, low=100))
+STARTUP_WEAK_GAIN_MS = min(1000, env_num("RESV_STARTUP_WEAK_GAIN_MS", 100, int, low=10))
+STARTUP_WEAK_POLLS = min(10, env_num("RESV_STARTUP_WEAK_POLLS", 2, int, low=2))
+HANDOFF_PTS_MS = min(30000, env_num("RESV_HANDOFF_PTS_MS", 2000, int))
+HANDOFF_REORDER_MS = min(250, env_num("RESV_HANDOFF_REORDER_MS", 100, int))
+HANDOFF_WAIT_MS = min(500, env_num("RESV_HANDOFF_WAIT_MS", 250, int, low=25))
+if 0 < STARTUP_WEAK_MS < 2000:
+    STARTUP_WEAK_MS = 2000
+if 0 < HANDOFF_PTS_MS < 250:
+    HANDOFF_PTS_MS = 250
 # The failover plugin supplies the defaults. Existing hand-written profiles
 # keep their previous behaviour until they explicitly enable each check.
 SILENCE_S = env_num("RESV_SILENCE_S", 0, int)
@@ -512,6 +525,19 @@ def timeline_projection(path, now):
     return projected if projected - now < TS_WRAP_S / 2 else None
 
 
+def ts_delta(a, b):
+    """Signed tick distance across the 33-bit MPEG timestamp wrap."""
+    return ((a - b + (1 << 32)) & ((1 << 33) - 1)) - (1 << 32)
+
+
+def latest_picture(previous, pts):
+    # B pictures can follow their reference in decode order, but precede
+    # it on screen. Never carry the high point across a clock jump.
+    if previous is not None and 0 < ts_delta(previous, pts) <= HANDOFF_REORDER_MS * 90:
+        return previous
+    return pts
+
+
 def pes_pts(buf_, i):
     if not buf_[i + 1] & 0x40 or not buf_[i + 3] & 0x10:
         return None
@@ -777,6 +803,7 @@ class TsParser:
         self.others = {}                                              # pid -> (last PCR, seconds run, count) since pcr_pid's last
         self.own_steps = deque(maxlen=8)                              # the clock's last accepted steps, on this PID
         self.video.last = self.audio.last = None
+        self.latest_pts = None
         self.video_tail = None  # absolute start and clock of the last video PES on this response
         self.video.head = self.audio.head = None
         self.psi = {}
@@ -1098,6 +1125,9 @@ class TsParser:
             track.head = head
             return
         t = pes_time(head, 14 if flags == 0xC0 else 9)
+        if track is self.video and HANDOFF_REORDER_MS:
+            pts = pes_time(head, 9) if flags == 0xC0 else t
+            self.latest_pts = latest_picture(None if track.pending_disc else self.latest_pts, pts)
         with self.holes_lock:
             track.observe(t)
 
@@ -2860,6 +2890,7 @@ class Rotation:
         self.expected = self.replacement = None
         self.external = False
         self.handoff_lock = threading.Lock()
+        self.pts_window = None
         self.recovery_started = None
         self.recovery_s = None
         self.needs_probe = False
@@ -3826,6 +3857,15 @@ def signal_content_cut(data, video_pid, audio_pid):
     return bytes(markers) + data
 
 
+class StartupSample(NamedTuple):
+    when: float
+    loss: float
+    pcr: float
+    pts: int
+    response: object
+    connecting: bool = False
+
+
 class StartupProtection:
     """One opportunity for the original source to catch up while playback continues."""
 
@@ -3837,6 +3877,7 @@ class StartupProtection:
         self.extended = False
         self.samples = deque()
         self.runway = deque()
+        self.weak = deque()
         self.last_gain = -math.inf
         self.progress = -math.inf
 
@@ -3882,6 +3923,36 @@ class StartupProtection:
                            last_write + 4.0)
         return max(0.05, min(0.5, deadline - time.monotonic()))
 
+    def track_weak_start(self, up, now, loss, usable):
+        # Only the normal polls contribute evidence. A synchronous status
+        # recheck cannot count as another interval of provider progress.
+        if not STARTUP_WEAK_MS:
+            return
+        rows = self.weak
+        if (usable * 1000 > STARTUP_WEAK_RESERVE_MS or up.parser.video.last is None
+                or up.response is None or up.cushion is None or up.reservoir.full
+                or up.probe is not None or up.processing):
+            rows.clear()
+            return
+        if rows and (now - rows[-1].when > 0.85 or up.response is not rows[-1].response
+                     or loss + STARTUP_WEAK_GAIN_MS / 1000 <= max(r.loss for r in rows) + 1e-6):
+            rows.clear()
+        rows.append(StartupSample(now, loss, up.parser.cum_pcr, up.parser.video.last, up.response))
+        while len(rows) > 1 and now - rows[1].when >= STARTUP_WEAK_MS / 1000:
+            rows.popleft()
+
+    def weak_start(self, now, loss, usable):
+        rows = self.weak
+        if (not rows or usable * 1000 > STARTUP_WEAK_RESERVE_MS or now - rows[-1].when >= 0.85
+                or rows[-1].when - rows[0].when < STARTUP_WEAK_MS / 1000
+                or loss - rows[0].loss + 1e-6 < STARTUP_WEAK_LOSS_MS / 1000
+                or loss + STARTUP_WEAK_GAIN_MS / 1000 <= max(r.loss for r in rows) + 1e-6
+                or sum(r.connecting for r in rows) < STARTUP_WEAK_POLLS):
+            return False
+        # A single front-load followed by a quiet socket is not a trickle.
+        return sum(b.pcr > a.pcr and ts_delta(b.pts, a.pts) > 0
+                   for a, b in pairwise(rows)) >= 3
+
     def observe(self, up, loss, *, confirmed=False):
         """End permanently on the first limit, even between switch decisions."""
         now = time.monotonic()
@@ -3901,6 +3972,7 @@ class StartupProtection:
             self.runway.popleft()
         if not confirmed:
             self.runway.append((now, loss, usable))
+            self.track_weak_start(up, now, loss, usable)
         # A real refill earns at most one observation window. Re-reading
         # the same clocks during confirmation cannot renew it.
         if not confirmed and len(self.runway) > 1 and self.deferred is not None:
@@ -3929,6 +4001,8 @@ class StartupProtection:
             # Do not spend a banked reserve on grace once a growing
             # shortfall has passed both status and alternative checks.
             reason = "reserve_draining"
+        elif confirmed and self.weak_start(now, loss, usable):
+            reason = "weak_start"
         elif expired:
             # Only extend an existing deferral. Neither an improvement nor
             # another confirmation moves the absolute cap from the first open.
@@ -3964,6 +4038,9 @@ class StartupProtection:
         log(f"failover: startup stream={up.rotation.current} reason={reason} "
             f"age={age:.2f}s held={held:.2f}s reserve={reserve:.2f}s usable={usable:.2f}s "
             f"loss={loss:.2f}s pipe_idle={pipe} media_rate={rate:.2f}x improving={int(improving)} "
+            f"weak_ms={round((now - self.weak[0].when) * 1000) if self.weak else 0} "
+            f"loss_growth_ms={round((loss - self.weak[0].loss) * 1000) if self.weak else 0} "
+            f"connecting_polls={sum(r.connecting for r in self.weak)} "
             f"adaptive_cap={STARTUP_ADAPTIVE_S}s idle_limit={STARTUP_IDLE_MS}ms min_rate={STARTUP_RATE_PCT}%",
             stderr=False)
         return reason in ("defer", "adaptive")
@@ -3982,6 +4059,7 @@ class SwitchingUpstream(Upstream):
     picture = None
     picture_started = 0.0
     clean_cut = False
+    reordered = 0
     audio_start = None
     trickling = False
     initial_open = True
@@ -3991,6 +4069,7 @@ class SwitchingUpstream(Upstream):
         self.content_cut = None
         self.picture = self.audio_start = None
         self.clean_cut = False
+        self.reordered = 0
         self.promotion_hold = None
         base, clock = self.reservoir.in_total, self.parser.cum_pcr
         if video_checks() or SILENCE_S or (PROMOTE_HEIGHT and self.rotation.failed):
@@ -4123,11 +4202,21 @@ class SwitchingUpstream(Upstream):
             # A trickling source can still finish its last video PES. Switching
             # mid-picture produced decoder errors on the old feed's last frame.
             pid = self.parser.video.pid
+            peak = self.parser.latest_pts
+            if self.picture and (last := pes_pts(self.picture, 0)) is not None:
+                peak = latest_picture(peak, last)
             for i in range(0, len(data) - 187, 188):
                 if video_start(data, i, pid):
+                    # Keep reordered pictures due before the outgoing reference.
+                    # The existing half-second abort deadline still applies.
+                    pts = pes_pts(data, i)
+                    if peak is not None and pts is not None and 0 < ts_delta(peak, pts) <= HANDOFF_REORDER_MS * 90:
+                        self.reordered += 1
+                        continue
                     self.force.set()
                     self.clean_cut = True
-                    log(f"failover: outgoing stream={self.rotation.current} clean_boundary=1", stderr=False)
+                    log(f"failover: outgoing stream={self.rotation.current} clean_boundary=1 "
+                        f"reordered={self.reordered} reorder_limit_ms={HANDOFF_REORDER_MS}", stderr=False)
                     if i:
                         super().pass_on(data[:i])
                     elif self.picture:
@@ -4185,6 +4274,10 @@ class SwitchingUpstream(Upstream):
             data = bytes(keep)
         if probe is not None:
             data = signal_content_cut(data, probe.video.pid, None)
+            # Old pictures may still be paced out of the reserve. Arm before
+            # publishing the new keyframe, once per accepted replacement.
+            reserve = self.cushion[0] if self.cushion else 0.0
+            self.rotation.pts_window = (self.rotation.current, now + reserve + 5.0)
         if self.monitor is not None and self.response is not None:
             if self.monitor.proc is None and not self.monitor.done.is_set():
                 self.monitor.start()
@@ -4359,10 +4452,14 @@ class SwitchingUpstream(Upstream):
             self.analysis_check = "check=status " + dispatch_snapshot(state)
             left = state.get("cushion_remaining")
             empty = type(left) in (int, float) and left == 0 and state.get("state") == "buffering"
-            return ((shortfall > 0 or empty) and state.get("state") in ("active", "buffering")
-                    and rot.matches(state, source) and state.get("url") == self.url
-                    and state.get("client_count", 0) > 0 and time.monotonic() - started < 1.0
-                    and self.ready_for_switch(live, shortfall))
+            valid = (rot.matches(state, source) and state.get("url") == self.url
+                     and state.get("client_count", 0) > 0 and time.monotonic() - started < 1.0
+                     and self.ready_for_switch(live, shortfall))
+            startup = self.startup
+            if (valid and shortfall > 0 and state.get("state") == "connecting"
+                    and startup is not None and startup.weak):
+                startup.weak[-1] = startup.weak[-1]._replace(connecting=True)
+            return valid and (shortfall > 0 or empty) and state.get("state") in ("active", "buffering")
         except (ApiFailure, OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError):
             # Optional telemetry. Missing or stale observations never trigger
             # a switch or interfere with the independent silence watchdog.
@@ -4707,9 +4804,101 @@ def stop_channel(listener, stream, rotation):
     abort_read(stream.upstream.response)
 
 
+def video_clocks(data, i):
+    """Read clocks from an intact, unscrambled video PES start in FFmpeg output."""
+    h = data[i + 3]
+    if data[i] != 0x47 or data[i + 1] & 0xc0 != 0x40 or h & 0xd0 != 0x10:
+        return None
+    extra = data[i + 4] + 1 if h & 32 else 0
+    p = i + 4 + extra
+    if (p + 14 > i + 188 or data[p:p+3] != b"\0\0\1" or data[p+3] >> 4 != 14
+            or data[p+6] & 0xc0 != 0x80 or p + 9 + data[p+8] > i + 188):
+        return None
+    both = data[p+7] & 0xc0 == 0xc0
+    if not data[p+7] & 128 or data[p+8] < (10 if both else 5):
+        return None
+    offset = p + 9
+    for j, prefix in ((offset, 3), (offset + 5, 1)) if both else ((offset, 2),):
+        if data[j] >> 4 != prefix or not data[j] & data[j+2] & data[j+4] & 1:
+            return None
+    pts = pes_time(data, offset)
+    dts = pes_time(data, offset + 5) if both else pts
+    rap = extra > 1 and data[i+5] & 0x40
+    return (data[i+1] & 31) << 8 | data[i+2], pts, dts, offset, rap
+
+
+class HandoffClock:
+    """Repair one stale PTS on a replacement keyframe. Normal packets never wait."""
+
+    def __init__(self):
+        self.previous = self.used = self.candidate = None
+        self.deadline = 0.0
+
+    def finish(self, reason, new=None):
+        if self.candidate is None:
+            return
+        stream, _, _, skew, _ = self.candidate
+        detail = f" new_offset_ticks={new}" if new is not None else ""
+        log(f"failover: handoff_pts stream={stream} reason={reason} skew_ticks={skew} "
+            f"limit_ms={HANDOFF_PTS_MS} wait_limit_ms={HANDOFF_WAIT_MS}{detail}", stderr=False)
+        self.candidate = None
+
+    def timeout(self, now):
+        if self.candidate is not None:
+            if now < self.deadline:
+                return self.deadline - now
+            self.finish("timeout")
+        return 0.25
+
+    def inspect(self, pending, start, window, now):
+        # The relay owns pending. While a suspect header is pending, no bytes
+        # move from its front, even if the header straddled two pipe reads.
+        self.timeout(now)
+        for i in range(start, len(pending) - 187, 188):
+            if not pending[i + 1] & 0x40:
+                continue
+            clocks = video_clocks(pending, i)
+            if clocks is None:
+                continue
+            pid, pts, dts, offset, rap = clocks
+            last, self.previous = self.previous, (pid, pts, dts)
+            skew = ts_delta(pts, dts)
+            continuous = last and pid == last[0] and 0 < ts_delta(dts, last[2]) < 9000
+            if self.candidate is None:
+                if (not rap or window is None or window is self.used or now > window[1]
+                        or abs(skew) <= HANDOFF_PTS_MS * 90):
+                    continue
+                self.used = window
+                if not continuous or not 0 <= ts_delta(last[1], last[2]) <= 9000:
+                    log(f"failover: handoff_pts stream={window[0]} reason=no_anchor skew_ticks={skew}", stderr=False)
+                    continue
+                self.candidate = window[0], offset, dts, skew, last[1]
+                self.deadline = now + HANDOFF_WAIT_MS / 1000
+                self.next_skew = None
+            elif not continuous or not 0 <= skew <= 9000:
+                self.finish("discontinuity")
+            elif self.next_skew is None:
+                self.next_skew = skew
+            else:
+                # Do not flatten ordinary B-frame reordering or copy the new
+                # source's clock origin. Only replace the five PTS bytes.
+                _, pos, base, _, prior_pts = self.candidate
+                value = (base + self.next_skew) % (1 << 33)
+                if abs(self.next_skew - skew) > 3 or not 0 < ts_delta(value, prior_pts) < 9000:
+                    self.finish("ambiguous")
+                    continue
+                pending[pos:pos+5] = bytes((0x31 | ((value >> 29) & 14), (value >> 22) & 255,
+                                            1 | ((value >> 14) & 254), (value >> 7) & 255,
+                                            1 | ((value << 1) & 254)))
+                self.finish("repaired", self.next_skew)
+        if len(pending) >= 1024 * 1024:
+            self.finish("size_limit")
+
+
 def relay_bridges(listener, link, reader, stream, rotation):
     """Preserve the writer across source changes in this tune only."""
     pending = bytearray()
+    clock = HandoffClock() if HANDOFF_PTS_MS else None
     history = OutputTail()
     pipe = None
     try:
@@ -4739,19 +4928,28 @@ def relay_bridges(listener, link, reader, stream, rotation):
                 rotation.attached.set()
             # Pause the pipe when the bridge is full. Keep watching for
             # disconnects and shutdown without timing out a slow consumer.
-            sending = len(pending) >= 188
+            timeout = clock.timeout(time.monotonic()) if clock else 0.25
+            sending = len(pending) >= 188 and not (clock and clock.candidate)
             output = pipe.fd if pipe is not None else link
             ready, writable, _ = select.select([link] if sending else [link, reader],
-                                               [output] if sending else [], [], 0.25)
+                                               [output] if sending else [], [], timeout)
             if link in ready:
+                if clock:
+                    clock.finish("bridge_changed")
                 link.close()
                 link = None
                 continue
             if reader in ready:
                 piece = os.read(reader, 188 * 64)
                 if not piece:
+                    if clock and clock.candidate:
+                        clock.finish("end_of_input")
+                        continue
                     break
+                start = len(pending) // 188 * 188
                 pending.extend(piece)
+                if clock:
+                    clock.inspect(pending, start, rotation.pts_window, time.monotonic())
             if output in writable:
                 try:
                     if pipe is not None:
@@ -4805,7 +5003,10 @@ def serve_channel(listener, channel):
     log(f"failover: worker {os.getpid()} serving channel {channel} stream={rotation.current} "
         f"target={TARGET_S:g}s extra_wait={RESERVE_WAIT_S:g}s floor={FLOOR:g}x headstart={HEADSTART_S:g}s "
         f"loss_limit={FAILOVER_MIN_S:g}s low_reserve={FAILOVER_RESERVE_S:g}s "
-        f"startup_window={STARTUP_WINDOW_S}s startup_recovery={STARTUP_RECOVERY_S}s")
+        f"startup_window={STARTUP_WINDOW_S}s startup_recovery={STARTUP_RECOVERY_S}s "
+        f"weak_ms={STARTUP_WEAK_MS} weak_reserve_ms={STARTUP_WEAK_RESERVE_MS} "
+        f"weak_loss_ms={STARTUP_WEAK_LOSS_MS} weak_gain_ms={STARTUP_WEAK_GAIN_MS} "
+        f"weak_polls={STARTUP_WEAK_POLLS} handoff_pts_ms={HANDOFF_PTS_MS} handoff_wait_ms={HANDOFF_WAIT_MS}")
     threading.Thread(target=relay_bridges, args=(listener, link, reader, stream, rotation), daemon=True).start()
     try:
         stream.run()
