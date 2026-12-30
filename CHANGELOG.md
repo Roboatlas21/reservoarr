@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.22.0] — 2026-12-30
+
+- Protect automatic handoffs against truncated video. Finish a planned cut at a video PES boundary, discard an unconfirmed tail on a broken connection, and join the backup at its validated random access point with fresh tables and whole audio packets.
+- Count usable reserve during startup. End protection on confirmed drain and require evidence of catch-up for an extension. Log the observations, exit reason and bytes skipped at handoff.
+- Keep the initial playback path, profile settings, provider connection limit and promotion policy unchanged.
+
 ## [6.21.0] — 2026-12-29
 
 - Log when a backup catches up completely and rebuilds its reserve despite a declining trend in the selected refills. The longer input trend must still pass.

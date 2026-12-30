@@ -5,6 +5,7 @@ stream or keeps trickling while Dispatcharr still reports healthy playback.
 The controller never calls a switch. Overlapping requests count separately.
 """
 import http.server
+import io
 import json
 import os
 import select
@@ -14,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -313,3 +315,42 @@ def test_automatic_failover(tmp_path, synth_ts, resv, stop_during_open, modern, 
                     time.sleep(0.05)
         finally:
             contender.close()
+
+
+@pytest.mark.e2e
+def test_abrupt_handoff_decodes_only_complete_matching_pictures(resv, synth_ts):
+    """Compare every decoded picture, including silent corruption without a warning."""
+    def pictures(ts):
+        raw = subprocess.check_output([
+            resv.FFMPEG_BIN, "-v", "error", "-xerror", "-i", "pipe:0", "-an",
+            "-fps_mode", "passthrough", "-f", "framemd5", "pipe:1",
+        ], input=ts)
+        return [line.split(b",")[-1] for line in raw.splitlines() if not line.startswith(b"#")]
+
+    with synth_ts.open("rb") as source:
+        data = source.read(188 * 20000)
+    starts = [i for i in range(0, len(data), 188) if resv.video_start(data, i, 256)]
+    expected = pictures(data[:starts[250]])
+    rotation = SimpleNamespace(current=1, last_write=1, failed=[], recovery_started=None)
+    up = resv.Stream("http://offline", "ua", rotation=rotation).upstream
+    # The primary disappears partway through picture 81, even mid TS packet.
+    with io.BytesIO(data[:starts[81] + 188 * 4 + 23]) as response:
+        up.response = response
+        up.drain(response)
+    up.parser.on_reconnect()
+    up.probe, up.pending = resv.TsParser(), bytearray()
+    rotation.current = 2
+    # The incoming feed opens mid-GOP. The first valid random access is 150.
+    with io.BytesIO(data[starts[137]:starts[232] + 188 * 4]) as response:
+        up.response = response
+        up.drain(response)
+    assert up.probe is None
+    up.reservoir.close()
+    chunks = []
+    while True:
+        chunk, _ = up.reservoir.take(0)
+        if chunk is None:
+            break
+        chunks.append(chunk)
+    output = subprocess.check_output(resv.FFMPEG_CMD, input=b"".join(chunks))
+    assert pictures(output) == expected[:81] + expected[150:232]

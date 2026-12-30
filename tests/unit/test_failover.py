@@ -763,7 +763,8 @@ def test_startup_deadline_never_slides(resv, startup, monkeypatch, window, grace
     resv.abort_read.assert_called_once_with(up.response)
 
 
-def test_tsn1_late_burst_while_video_keeps_playing(resv, startup):
+@pytest.mark.parametrize("recovering", [True, False])
+def test_tsn1_late_burst_while_video_keeps_playing(resv, startup, recovering):
     up, _, _, watch = startup
     # PCR progression from the TSN1 slowdown, then slow playback until
     # the delayed burst. Video times model the same moving clock.
@@ -773,6 +774,9 @@ def test_tsn1_late_burst_while_video_keeps_playing(resv, startup):
     def tick(now):
         idx = round((now - 2) * 2)
         pcr = observed[idx] if idx < len(observed) else 11.22 + (now - 12.5) * .75
+        if recovering and now >= 8:
+            # Periodic catch-up rather than a sustained 0.75x with zero reserve.
+            pcr += .55 * (1 + int((now - 8) / 2))
         if now >= 18.5:
             pcr += 24
             up.cushion = (18, 0, now)
@@ -785,9 +789,13 @@ def test_tsn1_late_burst_while_video_keeps_playing(resv, startup):
     trace = watch(tick, prefill=1.5, until=19)
     assert trace.count("reason=adaptive ") == 1
     assert "media_rate=" in trace and "adaptive_cap=20s" in trace
-    assert "reason=reserve_ready" in trace
-    assert "decision=switch" not in trace and up.startup is None
-    resv.abort_read.assert_not_called()
+    if recovering:
+        assert "reason=reserve_ready" in trace
+        assert "decision=switch" not in trace and up.startup is None
+        resv.abort_read.assert_not_called()
+    else:
+        assert "reason=no_catchup" in trace and "decision=switch" in trace
+        resv.abort_read.assert_called_once_with(up.response)
 
 
 @pytest.mark.parametrize(("fault", "expected", "reason"), [
@@ -810,7 +818,10 @@ def test_adaptive_startup_is_bounded_and_requires_progress(resv, startup, fault,
         if fault != "no_output" or now < 7:
             up.rotation.last_write = now
         if fault != "stuck_pcr" or now < 7:
-            up.parser.cum_pcr = 2 + now * .7
+            # Real partial refills keep the extension eligible while these
+            # independent clock, output and deadline safeguards are exercised.
+            bursts = (5, 7.5, 10) if fault == "deadline" else (5,)
+            up.parser.cum_pcr = 2 + now * .7 + .3 * sum(now >= t for t in bursts)
         if fault != "stuck_video" or now < 7:
             up.parser.video.last = round(now * .7 * 90000)
         if now >= 7:
@@ -1491,3 +1502,145 @@ def test_dry_exit_allows_bounded_silent_feed_switch(resv, stream, case, monkeypa
     assert not rotation.advance(up)
     monkeypatch.setattr(resv.time, "monotonic", lambda: 26)
     assert stream.dry_exit_due() == 16
+
+
+@pytest.mark.parametrize("rate", [.59, .71])
+def test_no_adaptive_extension_for_a_continuously_starving_tune(resv, startup, rate):
+    up, _, clock, watch = startup
+
+    def tick(now):
+        up.rotation.last_write = now
+        up.parser.cum_pcr = 2 + now * rate
+        up.parser.video.last = round(now * rate * 90000)
+
+    trace = watch(tick)
+    assert "reason=no_catchup" in trace and "reason=adaptive " not in trace
+    assert "held=3.00s" in trace and "improving=0" in trace
+    assert "decision=switch" in trace
+    assert trace.count("startup_age=") == int(clock.now * 2) - 1
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+def test_startup_switches_while_previously_banked_media_remains(resv, startup):
+    up, _, clock, watch = startup
+
+    def tick(now):
+        up.rotation.last_write = now
+        up.parser.cum_pcr = 8 + .3 * now
+        up.parser.video.last = round(now * .3 * 90000)
+        up.released_s = 5 + now
+        up.cushion = (4 - .7 * now, 0, now)
+        up.startup.measure(SimpleNamespace(released_s=up.released_s, cush=up.cushion[0]), 0)
+
+    trace = watch(tick)
+    assert "reason=reserve_draining" in trace and "reason=defer" not in trace
+    assert up.cushion[0] >= 2 and clock.now <= 2.5
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+def test_shortfall_ignores_unreleased_head_start(resv, startup):
+    up, _, _, _ = startup
+    up.open_source(None)
+    up.startup.measure(SimpleNamespace(released_s=1, cush=5), 0)
+    up.released_s = 5
+    up.cushion = (5, 0)
+    assert up.switch_threshold(5) == .5
+    assert up.ready_for_switch(up.response, .6)
+    up.startup = None
+    assert not up.ready_for_switch(up.response, .6)
+
+
+def test_no_frame_wait_on_initial_output_then_protect_a_split_picture(trickle):
+    up, _, _ = trickle
+    up.parser.video.pid = 256
+    video = b"\x47\x41\x00\x10" + bytes(184)
+    more = b"\x47\x01\x00\x11" + bytes(184)
+    up.ingest(video)
+    assert up.reservoir.take(0)[0] == video
+    up.rotation.last_write = 1
+    up.ingest(more + video)
+    up.ingest(more)
+    assert up.reservoir.take(0)[0] == more
+    assert up.reservoir.take(0)[0] == b""
+    up.ingest(video)
+    assert up.reservoir.take(0)[0] == video + more
+    up.analysis_cut = up.response
+    up.pass_on(video)
+    assert up.force.is_set() and up.clean_cut
+    assert up.reservoir.take(0)[0] == video
+
+
+@pytest.mark.parametrize("playing", [True, False])
+@pytest.mark.parametrize("exception", [True, False])
+def test_closed_source_keeps_all_but_the_unconfirmed_video_pes(trickle, playing, exception):
+    up, _, _ = trickle
+    up.parser.video.pid = 256
+    up.rotation.last_write = 1 if playing else None
+    video = b"\x47\x41\x00\x10" + bytes(184)
+    more = b"\x47\x01\x00\x11" + bytes(184)
+    good = video + more * 3
+    up.response.read1.side_effect = [good + video + more, more + more[:120], OSError() if exception else b""]
+    if exception:
+        with pytest.raises(OSError):
+            up.drain(up.response)
+    else:
+        up.drain(up.response)
+    assert up.picture is None
+    up.reservoir.put(b"backup")
+    assert up.reservoir.take(0)[0] == good
+    assert up.reservoir.take(0)[0] == b"backup"
+
+
+def test_probe_drops_dependent_pictures_and_split_audio_without_waiting(resv, trickle):
+    up, _, _ = trickle
+    video = b"\x47\x41\x00\x10" + bytes(184)
+    audio = b"\x47\x41\x01\x13" + bytes(184)
+    fragment = b"\x47\x01\x01\x12" + bytes(184)
+    pat = b"\x47\x40\x00\x10" + bytes(184)
+    pmt = b"\x47\x50\x00\x10" + bytes(184)
+    up.parser.video.pid, up.parser.audio.pid = 256, 257
+    up.probe = resv.TsParser()
+    up.probe.video.pid, up.probe.audio.pid = 256, 257
+    up.probe.pmt_pid, up.probe.tables = 4096, {0: pat, 4096: pmt}
+    up.probe.first_rap = 188
+    up.probe.cum_pcr = .5
+    up.pending = bytearray(b"x" * 188)
+    up.pass_on(video + fragment)
+    assert up.probe is None
+    up.pass_on(fragment + audio)
+    expected = resv.discontinuity_packet(256, 0x10) + pat + pmt + video
+    assert b"".join(up.reservoir.chunks) == expected + resv.discontinuity_packet(257, 0x13) + audio
+
+
+def test_sustained_trickle_after_initial_burst_keeps_recovery_time(resv, startup):
+    up, _, clock, watch = startup
+
+    def tick(now):
+        up.rotation.last_write = now
+        up.parser.cum_pcr = 10.7 + now * .71
+        up.parser.video.last = round(up.parser.cum_pcr * 90000)
+        up.cushion = (5.7 - now * .29, 0, now)
+        if up.startup:
+            up.startup.measure(SimpleNamespace(released_s=6, cush=up.cushion[0]), 0)
+
+    trace = watch(tick)
+    assert "reason=reserve_ready" in trace
+    assert any("decision=switch" in line and "trickling=1" in line for line in trace.splitlines())
+    assert up.cushion[0] > 4.5 and clock.now <= 3.5
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+@pytest.mark.parametrize("pattern", ["pause", "flat", "new", "burst", "ample", "short"])
+def test_early_trickle_requires_continuous_slow_input_and_falling_reserve(trickle, pattern):
+    up, _, _ = trickle
+    history = deque()
+    for i in range(6):
+        if pattern == "new" and i == 4:
+            up.response = Mock()
+        t = i * (.1 if pattern == "short" else .5)
+        up.parser.cum_pcr = 10 + (0 if pattern == "pause" else .6 * t)
+        if pattern == "burst" and i == 5:
+            up.parser.cum_pcr += 2
+        up.cushion = ((8 if pattern == "ample" else 5.8) - (0 if pattern == "flat" else .4 * t), 0, t)
+        up.input_shortfall(up.response, history, t)
+    assert not up.trickling

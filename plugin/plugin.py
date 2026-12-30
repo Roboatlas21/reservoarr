@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.21.0"
+    version = "6.22.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -114,7 +114,7 @@ class Plugin:
          "Allow 0 to 4 seconds once for a confirmed slowdown while video is playing. "
          "This adds no tune delay. Zero disables startup protection."),
         ("startup_adaptive_s", "Adaptive startup limit from tune (seconds)", 20, range(31),
-         "Allow an existing deferral to continue while video progresses and output remains active. "
+         "Require recent catch-up or usable reserve growth, moving media and active output. "
          "Absolute limit from the start of the tune, up to 30 seconds. Zero disables the extension."),
         ("startup_idle_ms", "Maximum output or media idle time during extension (milliseconds)", 1500, range(100, 3001),
          "End the extension after this much time without output or advancing media. Choose 100 to 3000 ms."),

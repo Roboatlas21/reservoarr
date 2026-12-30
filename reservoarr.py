@@ -777,6 +777,7 @@ class TsParser:
         self.others = {}                                              # pid -> (last PCR, seconds run, count) since pcr_pid's last
         self.own_steps = deque(maxlen=8)                              # the clock's last accepted steps, on this PID
         self.video.last = self.audio.last = None
+        self.video_tail = None  # absolute start and clock of the last video PES on this response
         self.video.head = self.audio.head = None
         self.psi = {}
         self.sample = None                                            # packets since a restart, until CLIP_SAMPLE_BYTES
@@ -840,6 +841,8 @@ class TsParser:
                     if (self.first_rap is None and pusi and afc & 0x2 and buf_[i + 4] and buf_[i + 5] & 0x40
                             and opens_with_sps(buf_, start, end, self.video_type)):
                         self.first_rap = self.base + i
+                    if pusi:
+                        self.video_tail = (self.base + i, self.cum_pcr)
                     self._pes(buf_, start, end, self.video, pusi)
                 elif pid == self.audio.pid and (pusi or self.audio.head is not None):
                     self._pes(buf_, start, end, self.audio, pusi)
@@ -3545,7 +3548,11 @@ class AnalysisTrace:
         # after the lookup and keep the age of the original loss observation.
         now = time.monotonic()
         sample = up.cushion
+        startup = up.startup
         if sample is None:
+            if startup is not None:
+                log(f"failover: sample stream={rot.current} phase=prefill startup_age={now - startup.started:.2f}s "
+                    f"decision={decision} {up.analysis_check}", stderr=False)
             return
         reserve = sample[0]
         low = reserve <= max(FAILOVER_RESERVE_S, handoff_budget(rot.recovery_s) + 0.5)
@@ -3574,12 +3581,15 @@ class AnalysisTrace:
         last = rot.last_write
         age = "n/a" if last is None else f"{max(0, now - last):.2f}s"
         pending = up.reservoir.in_total - sample[1]
+        detail = (f" startup_age={now - startup.started:.2f}s usable={startup.usable:.2f}s"
+                  if startup is not None else "")
         log(f"failover: sample stream={rot.current} phase={phase} elapsed={dt:.2f}s "
             f"media_in={media - self.media:.2f}s reserve={reserve:.2f}s loss={loss:.2f}s "
-            f"threshold={loss_threshold(reserve, rot.recovery_s):.2f}s "
+            f"threshold={up.switch_threshold(reserve):.2f}s "
             f"budget={handoff_budget(rot.recovery_s):.2f}s input_wait={waited - self.waited:.2f}s "
             f"pipe_idle={age} pending_bytes={pending} processing={int(up.processing)} "
-            f"check_ms={(now - sampled_at) * 1000:.0f} decision={decision} {up.analysis_check}", stderr=False)
+            f"check_ms={(now - sampled_at) * 1000:.0f} decision={decision} {up.analysis_check}{detail} "
+            f"trickling={int(up.trickling)}", stderr=False)
         self.last, self.media, self.waited = now, media, waited
 
 
@@ -3826,6 +3836,8 @@ class StartupProtection:
         self.filled = False
         self.extended = False
         self.samples = deque()
+        self.runway = deque()
+        self.last_gain = -math.inf
         self.progress = -math.inf
 
     def media_rate(self, now, parser):
@@ -3882,6 +3894,25 @@ class StartupProtection:
         # Keep the original deadline until the feed has actually rebuilt reserve.
         usable = max(0.0, min(reserve, self.usable))
         recovered = self.deferred is not None and usable >= 0.5 and loss <= 0.1 + 1e-6
+        # A clock advancing at half speed can still run the player dry.
+        # Compare with the recent high-water loss and low-water usable reserve.
+        # A catch-up burst can occur partway through the observation window.
+        while self.runway and now - self.runway[0][0] > 3.0:
+            self.runway.popleft()
+        if not confirmed:
+            self.runway.append((now, loss, usable))
+        # A real refill earns at most one observation window. Re-reading
+        # the same clocks during confirmation cannot renew it.
+        if not confirmed and len(self.runway) > 1 and self.deferred is not None:
+            _, previous_loss, previous_bank = self.runway[-2]
+            if any(t >= self.deferred and ((loss < previous_loss and debt - loss >= 0.1 - 1e-6)
+                                           or (usable > previous_bank and usable - bank >= 0.1 - 1e-6))
+                   for t, debt, bank in self.runway):
+                self.last_gain = now
+        improving = now - self.last_gain < 3.0
+        draining = (confirmed and usable < handoff_budget(up.rotation.recovery_s)
+                    and any(now - t >= 0.9 and bank - usable >= 0.5 and loss - debt >= 0.5
+                            for t, debt, bank in self.runway))
         rate = self.media_rate(now, up.parser)
         expired = age >= STARTUP_WINDOW_S or (self.deferred is not None and held >= STARTUP_RECOVERY_S)
         if self.filled:
@@ -3894,6 +3925,10 @@ class StartupProtection:
             reason = "output_idle"
         elif recovered:
             reason = "recovered"
+        elif draining:
+            # Do not spend a banked reserve on grace once a growing
+            # shortfall has passed both status and alternative checks.
+            reason = "reserve_draining"
         elif expired:
             # Only extend an existing deferral. Neither an improvement nor
             # another confirmation moves the absolute cap from the first open.
@@ -3906,6 +3941,8 @@ class StartupProtection:
                 elif now - self.progress >= idle_limit or rate * 100 + 1e-6 < STARTUP_RATE_PCT:
                     if self.extended:
                         reason = "media_slow"
+                elif not improving:
+                    reason = "no_catchup"
                 elif self.extended:
                     return True
                 else:
@@ -3919,13 +3956,14 @@ class StartupProtection:
             if self.deferred is not None:
                 return True
             self.deferred = now
+            self.runway.append((now, loss, usable))
             reason = "defer"
         if reason not in ("defer", "adaptive"):
             up.startup = None
         pipe = "n/a" if idle is None else f"{idle:.2f}s"
         log(f"failover: startup stream={up.rotation.current} reason={reason} "
             f"age={age:.2f}s held={held:.2f}s reserve={reserve:.2f}s usable={usable:.2f}s "
-            f"loss={loss:.2f}s pipe_idle={pipe} media_rate={rate:.2f}x "
+            f"loss={loss:.2f}s pipe_idle={pipe} media_rate={rate:.2f}x improving={int(improving)} "
             f"adaptive_cap={STARTUP_ADAPTIVE_S}s idle_limit={STARTUP_IDLE_MS}ms min_rate={STARTUP_RATE_PCT}%",
             stderr=False)
         return reason in ("defer", "adaptive")
@@ -3941,12 +3979,18 @@ class SwitchingUpstream(Upstream):
     monitor = None
     content_cut = None
     promotion_hold = None
-    mark_content_seam = False
+    picture = None
+    picture_started = 0.0
+    clean_cut = False
+    audio_start = None
+    trickling = False
     initial_open = True
 
     def drain(self, r):
         # Never compare different sources, including retries of the same URL.
         self.content_cut = None
+        self.picture = self.audio_start = None
+        self.clean_cut = False
         self.promotion_hold = None
         base, clock = self.reservoir.in_total, self.parser.cum_pcr
         if video_checks() or SILENCE_S or (PROMOTE_HEIGHT and self.rotation.failed):
@@ -3968,7 +4012,24 @@ class SwitchingUpstream(Upstream):
                     if offset >= base:
                         cut, cut_clock = offset, pcr
                 self.reservoir.reject_tail(cut, self.parser.cum_pcr - cut_clock, self.parser.video.pid, base)
-                self.mark_content_seam = True
+            elif not self.stop.is_set() and not self.clean_cut:
+                self.drop_unfinished(base)
+            self.picture = None
+
+    def drop_unfinished(self, base):
+        # Once playing we retain the open PES outside the reservoir. A cold
+        # front-load can already be queued before the first write. Trim that
+        # suffix only if the pacer hasn't started releasing it.
+        dropped = len(self.picture) if self.picture else 0
+        tail = self.parser.video_tail
+        res = self.reservoir
+        if not dropped and tail and tail[0] >= base:
+            offset, clock = tail
+            with res.cond:
+                if res.in_total - res.bytes <= offset < res.in_total and res.in_total - offset <= 2 * 1024 * 1024:
+                    dropped = res.in_total - offset
+                    res.reject_tail(offset, self.parser.cum_pcr - clock)
+        log(f"failover: outgoing stream={self.rotation.current} unconfirmed_tail_bytes={dropped}", stderr=False)
 
     def bad_content(self, live, kind, start, duration):
         with self.lock:
@@ -4058,10 +4119,6 @@ class SwitchingUpstream(Upstream):
     def pass_on(self, data):
         if not data:
             return
-        if self.monitor is not None and self.response is not None:
-            if self.monitor.proc is None and not self.monitor.done.is_set():
-                self.monitor.start()
-            self.monitor.offer(data)
         if self.analysis_cut is not None and self.analysis_cut is self.response:
             # A trickling source can still finish its last video PES. Switching
             # mid-picture produced decoder errors on the old feed's last frame.
@@ -4069,8 +4126,12 @@ class SwitchingUpstream(Upstream):
             for i in range(0, len(data) - 187, 188):
                 if video_start(data, i, pid):
                     self.force.set()
+                    self.clean_cut = True
+                    log(f"failover: outgoing stream={self.rotation.current} clean_boundary=1", stderr=False)
                     if i:
                         super().pass_on(data[:i])
+                    elif self.picture:
+                        self.ingest(b"")
                     return
         if self.probe is not None:
             self.pending.extend(data)
@@ -4098,14 +4159,39 @@ class SwitchingUpstream(Upstream):
                 # React immediately to a slow handoff, ease down after faster ones.
                 self.rotation.recovery_s = max(now - started, (self.rotation.recovery_s or 0) * 0.8)
             elapsed = f" recovery={now - started:.2f}s" if started is not None else ""
-            log(f"failover: usable video stream={self.rotation.current} probe_pcr={self.probe.cum_pcr:.2f}s"
-                f"{elapsed}", stderr=False)
-            data = bytes(self.pending)
-            if self.mark_content_seam:
-                data = signal_content_cut(data, self.probe.video.pid, self.probe.audio.pid)
-                self.mark_content_seam = False
-            self.pending, self.probe = bytearray(), None
-            super().pass_on(data)
+            probe = self.probe
+            log(f"failover: usable video stream={self.rotation.current} probe_pcr={probe.cum_pcr:.2f}s"
+                f"{elapsed} skipped_prefix_bytes={probe.first_rap}", stderr=False)
+            # We already waited for this random-access point. Keep its whole
+            # PAT/PMT, but never decode the preceding GOP against old references.
+            head = b"".join(probe.tables[pid] for pid in (0, probe.pmt_pid) if pid in probe.tables)
+            data = head + self.pending[probe.first_rap:]
+            self.audio_start = probe.audio.pid
+            self.pending = bytearray()
+        else:
+            probe = None
+        if self.audio_start is not None:
+            # The video cut can land inside an audio PES, even across reads.
+            # Keep the video moving while waiting for the first whole audio unit.
+            keep = bytearray()
+            for i in range(0, len(data), 188):
+                if ((data[i + 1] & 31) << 8 | data[i + 2]) != self.audio_start:
+                    keep.extend(data[i:i + 188])
+                elif data[i + 1] & 0x40 and data[i + 3] & 0x10:
+                    keep.extend(discontinuity_packet(self.audio_start, data[i + 3]))
+                    keep.extend(data[i:])
+                    self.audio_start = None
+                    break
+            data = bytes(keep)
+        if probe is not None:
+            data = signal_content_cut(data, probe.video.pid, None)
+        if self.monitor is not None and self.response is not None:
+            if self.monitor.proc is None and not self.monitor.done.is_set():
+                self.monitor.start()
+            self.monitor.offer(data)
+        super().pass_on(data)
+        if probe is not None:
+            self.probe = None
             self.rotation.needs_probe = False
             if self.rotation.failed:
                 self.candidate = BackupHealth(time.monotonic(), self.parser, self.rotation.current)
@@ -4122,10 +4208,8 @@ class SwitchingUpstream(Upstream):
                     f"shadow_factor={PROMOTE_SHADOW_FACTOR} shadow_catchup={PROMOTE_SHADOW_CATCHUP_S}s "
                     f"shadow_gain_ms={PROMOTE_SHADOW_GAIN_MS} shadow_peaks_per_minute={PROMOTE_SHADOW_PEAKS}",
                     stderr=False)
-        else:
-            super().pass_on(data)
-            if self.candidate is not None or self.trend_followup is not None:
-                self.check_promotion(time.monotonic())
+        elif self.candidate is not None or self.trend_followup is not None:
+            self.check_promotion(time.monotonic())
 
     def check_promotion(self, now):
         check = self.candidate or self.trend_followup
@@ -4145,7 +4229,28 @@ class SwitchingUpstream(Upstream):
                 self.trend_followup = check
 
     def ingest(self, data):
-        super().ingest(data)
+        # A complete TS packet can still contain only part of a picture.
+        # After first output keep the final open video PES until the next
+        # start proves the boundary. Never wait for more data on disconnect.
+        pid = self.probe.video.pid if self.probe is not None else self.parser.video.pid
+        start = None
+        if pid is not None and not self.clean_cut and self.rotation.last_write is not None:
+            start = next((i for i in range(len(data) - 188, -1, -188) if video_start(data, i, pid)), None)
+        if self.picture is not None:
+            if start is None and not self.clean_cut:
+                self.picture.extend(data)
+                if len(self.picture) <= 2 * 1024 * 1024 and time.monotonic() - self.picture_started < 1:
+                    return
+                # Missing starts must not stall a malformed or changed PID.
+                data = b""
+            super().ingest(self.picture)
+            self.picture = None
+        if start is not None:
+            self.picture = bytearray(data[start:])
+            self.picture_started = time.monotonic()
+            data = data[:start]
+        if data:
+            super().ingest(data)
         self.rotation.recovery_started = None
 
     def stalled(self, now):
@@ -4167,6 +4272,7 @@ class SwitchingUpstream(Upstream):
         load cannot pay for a future outage. Catch-up bursts cancel debt.
         Keep at most a minute so old dips cannot trigger a later switch.
         """
+        self.trickling = False
         if (live is None or live is not self.response or self.probe is not None
                 or self.reservoir.full or self.cushion is None or self.parser.cum_pcr <= 0):
             history.clear()
@@ -4177,8 +4283,39 @@ class SwitchingUpstream(Upstream):
             history.popleft()
         # Wall time minus the provider clock rises when the input slows.
         lag = now - self.parser.cum_pcr
-        history.append((live, now, lag))
-        return lag - min(mark for _, _, mark in history)
+        reserve = self.cushion[0]
+        if 0 < reserve <= self.recovery_floor():
+            # A quiet interval between normal bursts is not a trickle.
+            # Require advancing input across three polls, worsening debt
+            # and a real drop in banked media. Recheck after API lookups.
+            end, last = now, lag
+            steps = 0
+            for _, t, debt, bank in reversed(history):
+                if now - t > 3 or last < debt - 0.01:
+                    break
+                if end - t < 0.25:
+                    continue
+                if end - t - (last - debt) <= 0.01:
+                    break
+                steps += 1
+                if steps >= 3 and now - t >= 1.45 and lag - debt >= 0.5 and bank - reserve >= 0.5:
+                    self.trickling = True
+                    break
+                end, last = t, debt
+        history.append((live, now, lag, reserve))
+        return lag - min(mark for _, _, mark, _ in history)
+
+    def recovery_floor(self):
+        # Time to get usable video, excluding the 1.5 s for confirmation.
+        return min(FAILOVER_RESERVE_S, handoff_budget(self.rotation.recovery_s) - 1.5)
+
+    def switch_threshold(self, reserve):
+        startup = self.startup
+        if startup is not None and self.released_s is not None and not startup.filled:
+            reserve = min(reserve, startup.usable)
+        if self.trickling and reserve <= self.recovery_floor():
+            return min(0.5, FAILOVER_MIN_S)
+        return loss_threshold(reserve, self.rotation.recovery_s)
 
     def ready_for_switch(self, live, shortfall=0.0):
         # Check before and after the API call. A replacement, a refilled
@@ -4197,7 +4334,7 @@ class SwitchingUpstream(Upstream):
                 and not self.stop.is_set() and not self.force.is_set()
                 and not self.rotation.detached.is_set() and not self.rotation.external
                 and self.probe is None and not self.processing and not self.reservoir.full
-                and (shortfall >= loss_threshold(sample[0], self.rotation.recovery_s)
+                and (shortfall >= self.switch_threshold(sample[0])
                      or (shortfall == 0 and sample[0] <= min(2.0, FAILOVER_RESERVE_S))))
 
     def switch_signal(self, live, *, confirm, shortfall=0.0):
@@ -4246,6 +4383,7 @@ class SwitchingUpstream(Upstream):
             loss = self.input_shortfall(live, history, now)
             startup = self.startup
             if startup is not None:
+                trace.detailed_until = max(trace.detailed_until, startup.started + max(STARTUP_WINDOW_S, STARTUP_ADAPTIVE_S))
                 startup.observe(self, loss)
             early = loss > 0 and self.ready_for_switch(live, loss)
             shortfall = loss if early else 0.0

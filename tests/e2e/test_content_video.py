@@ -36,7 +36,7 @@ def test_keyframe_failover(resv, stream, source, audio, mode, fault):
     ], timeout=30)
     r = stream.reservoir
     up = resv.SwitchingUpstream("local", "ua", r, stream.parser, stream.stop)
-    up.rotation = SimpleNamespace(current=2, failed=[1], detached=threading.Event(), external=False)
+    up.rotation = SimpleNamespace(current=2, failed=[1], detached=threading.Event(), external=False, last_write=time.monotonic())
     r.put(b"prior" * 188)
     stream.parser.fed = r.in_total
     seen = []
