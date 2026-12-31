@@ -1611,6 +1611,7 @@ class Upstream:
     watcher on ffmpeg's stderr, the #5 detector and the stall watchdog (#4)."""
 
     rotation = None
+    input_clock = None
     cushion = None
     released_s = None
     startup = None
@@ -2495,6 +2496,8 @@ class Stream:
         upstream = SwitchingUpstream if rotation is not None else Upstream
         self.upstream = upstream(url, ua, self.reservoir, self.parser, self.stop)
         self.upstream.rotation = rotation
+        if rotation is not None and HANDOFF_PTS_MS:
+            self.upstream.input_clock = InputClock()
         self.detector = CorruptionDetector()
         self.diagnostics = None
         self.decode = None                                            # DecodeMonitor when RESV_DECODE_MONITOR=1
@@ -2722,6 +2725,8 @@ class Stream:
                 pacer.pace(len(d), level)
                 aligned, tail = align_to_188(tail, d)
                 if aligned:
+                    if self.upstream.input_clock is not None:
+                        aligned = self.upstream.input_clock.apply(aligned, released_total - len(tail) - len(aligned))
                     write_all(ff.stdin, aligned)
                     if self.decode:
                         self.decode.feed(aligned)
@@ -4254,6 +4259,9 @@ class SwitchingUpstream(Upstream):
             # We already waited for this random-access point. Keep its whole
             # PAT/PMT, but never decode the preceding GOP against old references.
             head = b"".join(probe.tables[pid] for pid in (0, probe.pmt_pid) if pid in probe.tables)
+            if self.input_clock is not None:
+                first = pes_clocks(self.pending, probe.first_rap)
+                self.input_clock.mark(self.reservoir.in_total, self.rotation.current, first)
             data = head + self.pending[probe.first_rap:]
             self.audio_start = probe.audio.pid
             self.pending = bytearray()
@@ -4804,14 +4812,15 @@ def stop_channel(listener, stream, rotation):
     abort_read(stream.upstream.response)
 
 
-def video_clocks(data, i):
-    """Read clocks from an intact, unscrambled video PES start in FFmpeg output."""
+def pes_clocks(data, i, *, audio=False):
+    """Read an intact MPEG-2 PES timestamp header contained in one TS packet."""
     h = data[i + 3]
     if data[i] != 0x47 or data[i + 1] & 0xc0 != 0x40 or h & 0xd0 != 0x10:
         return None
     extra = data[i + 4] + 1 if h & 32 else 0
     p = i + 4 + extra
-    if (p + 14 > i + 188 or data[p:p+3] != b"\0\0\1" or data[p+3] >> 4 != 14
+    if (p + 14 > i + 188 or data[p:p+3] != b"\0\0\1"
+            or not (data[p+3] >> 4 == 14 or audio and (data[p+3] == 0xbd or data[p+3] >> 5 == 6))
             or data[p+6] & 0xc0 != 0x80 or p + 9 + data[p+8] > i + 188):
         return None
     both = data[p+7] & 0xc0 == 0xc0
@@ -4825,6 +4834,83 @@ def video_clocks(data, i):
     dts = pes_time(data, offset + 5) if both else pts
     rap = extra > 1 and data[i+5] & 0x40
     return (data[i+1] & 31) << 8 | data[i+2], pts, dts, offset, rap
+
+
+def put_time(data, pos, ticks):
+    """Replace the 33 clock bits, preserving PTS/DTS flags and marker bits."""
+    data[pos:pos+5] = bytes((data[pos] & 0xf1 | ((ticks >> 29) & 14), (ticks >> 22) & 255,
+                             1 | ((ticks >> 14) & 254), (ticks >> 7) & 255, 1 | ((ticks << 1) & 254)))
+
+
+class InputClock:
+    """Join accepted feeds on the remuxer's clock. Never change parser or reservoir time."""
+
+    def __init__(self):
+        self.marks = deque()
+        self.offset = 0
+        self.last = self.peak = self.step = None
+
+    def mark(self, position, stream, first):
+        # Fetcher publishes before put(). Only the pump consumes these marks.
+        # Each put belongs to one response, so take() cannot straddle a cut.
+        self.marks.append((position, stream, first))
+
+    def join(self, first):
+        if first is None or not first[4] or self.step is None:
+            return "no_anchor"
+        _, pts, dts, _, _ = first
+        skew = ts_delta(pts, dts)
+        lead = ts_delta(self.peak, self.last[1])
+        if not 0 <= skew <= 22500 or not 0 <= lead <= 22500:
+            return "ambiguous"
+        # Advance by one outgoing decode interval. Keep the incoming random
+        # access picture later than every displayed picture, including B frames.
+        target = self.last[1] + self.step
+        if self.step + skew <= lead:
+            target += lead - skew
+        self.offset = ts_delta(target, dts)
+        return "aligned" if self.offset else "continuous"
+
+    def apply(self, data, position):
+        while self.marks and self.marks[0][0] <= position:
+            at, stream, first = self.marks.popleft()
+            self.offset = 0
+            # A bad response may have been discarded in its entirety. Only
+            # use a marker if the corresponding first bytes actually survived.
+            if at != position or self.marks and self.marks[0][0] == position:
+                continue
+            reason = self.join(first)
+            self.last = self.peak = self.step = None
+            log(f"failover: input_clock stream={stream} reason={reason} offset_ticks={self.offset}", stderr=False)
+
+        shift = self.offset
+        if shift:
+            data = bytearray(data)
+        for i in range(0, len(data) - 187, 188):
+            if (shift and data[i] == 0x47 and not data[i+1] & 0x80 and data[i+3] & 0xe0 == 0x20
+                    and 7 <= data[i+4] <= 183 and data[i+5] & 16):
+                # Shift only PCR_base, preserving the 27 MHz extension.
+                base = int.from_bytes(data[i+6:i+11], "big") >> 7
+                value = ((base + shift) & ((1 << 33) - 1)) << 7
+                data[i+6:i+11] = (value | (data[i+10] & 127)).to_bytes(5, "big")
+            if not data[i+1] & 0x40:
+                continue
+            clocks = pes_clocks(data, i, audio=bool(shift))
+            if clocks is None:
+                if self.last and video_start(data, i, self.last[0]):
+                    self.last = self.peak = self.step = None
+                continue
+            pid, pts, dts, pos, _ = clocks
+            if shift:
+                put_time(data, pos, pts + shift)
+                if data[pos-2] & 64:
+                    put_time(data, pos+5, dts + shift)
+            if data[pos-6] >> 4 == 14:  # video stream_id
+                step = ts_delta(dts + shift, self.last[1]) if self.last and self.last[0] == pid else 0
+                self.step = step if 450 <= step <= 9000 else None
+                self.last = (pid, dts + shift)
+                self.peak = latest_picture(self.peak if self.step else None, pts + shift)
+        return data
 
 
 class HandoffClock:
@@ -4857,7 +4943,7 @@ class HandoffClock:
         for i in range(start, len(pending) - 187, 188):
             if not pending[i + 1] & 0x40:
                 continue
-            clocks = video_clocks(pending, i)
+            clocks = pes_clocks(pending, i)
             if clocks is None:
                 continue
             pid, pts, dts, offset, rap = clocks
@@ -4887,9 +4973,7 @@ class HandoffClock:
                 if abs(self.next_skew - skew) > 3 or not 0 < ts_delta(value, prior_pts) < 9000:
                     self.finish("ambiguous")
                     continue
-                pending[pos:pos+5] = bytes((0x31 | ((value >> 29) & 14), (value >> 22) & 255,
-                                            1 | ((value >> 14) & 254), (value >> 7) & 255,
-                                            1 | ((value << 1) & 254)))
+                put_time(pending, pos, value)
                 self.finish("repaired", self.next_skew)
         if len(pending) >= 1024 * 1024:
             self.finish("size_limit")

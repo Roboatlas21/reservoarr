@@ -170,3 +170,105 @@ def test_reorder_limit_does_not_follow_a_clock_reset(resv, monkeypatch, limit):
     monkeypatch.setattr(resv, "HANDOFF_REORDER_MS", limit)
     assert resv.latest_picture(7500, 4500) == 4500
     assert resv.latest_picture(7500, 7200) == (7500 if limit else 7200)
+
+
+def audio_pts(ticks, stream_id):
+    header = b"\x47\x41\x01\x10\0\0\1" + bytes([stream_id, 0, 0, 0x80, 0x80, 5])
+    return (header + stamp(ticks, 2)).ljust(188, b"\xff")
+
+
+def pcr_packet(ticks):
+    pcr = ((ticks % (1 << 33)) << 15 | 0x7e00 | 299).to_bytes(6, "big")
+    return (b"\x47\x01\x00\x23\xb7\x10" + pcr).ljust(188, b"\xff")
+
+
+@pytest.mark.parametrize("audio", [0xc0, 0xdf, 0xbd])
+@pytest.mark.parametrize("base,incoming", [
+    (1240270470, 1226762970),  # Sportsnet World
+    (1226762970, 5970),
+    ((1 << 33) - 1500, 42000),
+    (90000, (1 << 33) - 2400),
+    (90000, 700000000),
+])
+def test_one_offset_preserves_pcr_extension_audio_and_reordering(resv, audio, base, incoming):
+    clock = resv.InputClock()
+    old = picture(base, base-1500) + picture(base+1500, base)
+    key = picture(incoming+3000, incoming, True, 512)
+    clock.mark(len(old), 2, resv.pes_clocks(key, 0))
+    assert clock.apply(old, 0) is old  # Replacement already queued behind the old feed.
+    target = base + 1500
+    marker = resv.discontinuity_packet(512, 0x10)
+    assert clock.apply(marker, len(old)) == marker
+
+    def segment(t):
+        return (pcr_packet(t-6000) + picture(t+3000, t, True, 512)
+                + audio_pts(t+1080, audio) + picture(t+12000, t+3000, pid=512)
+                + picture(t+6000, t+6000, pid=512))
+    assert clock.apply(segment(incoming), len(old)+188) == segment(target)
+    assert clock.apply(audio_pts(incoming+3000, audio), len(old)+1128) == audio_pts(target+3000, audio)
+
+
+def test_world_crossing_and_queued_second_switch(resv):
+    clock = resv.InputClock()
+    old = picture(1240271970, 1240270470) + picture(1240273470, 1240271970)
+    key = picture(1234874970, 1234865970, True)
+    middle = key + picture(1234868940, 1234868940) + picture(1234872000, 1234872000)
+    last = picture(7470, 5970, True)
+    clock.mark(len(old), 57012, resv.pes_clocks(key, 0))
+    clock.mark(len(old+middle), 56366, resv.pes_clocks(last, 0))
+    clock.apply(old, 0)
+    result = clock.apply(middle, len(old))
+    assert resv.pes_clocks(result, 0)[1:3] == (1240282470, 1240273470)
+    assert resv.ts_delta(resv.pes_clocks(result, 376)[2], resv.pes_clocks(result, 188)[2]) == 3060
+    next_key = clock.apply(last, len(old+middle))
+    assert resv.ts_delta(resv.pes_clocks(next_key, 0)[2], resv.pes_clocks(result, 376)[2]) == 3060
+    assert not clock.marks
+
+
+@pytest.mark.parametrize("case", ["initial", "skipped", "missing", "stale", "damaged", "not_rap", "gap"])
+def test_uncertain_input_anchor_does_not_shift_bytes(resv, case):
+    clock = resv.InputClock()
+    old = picture(1500, 0) + picture(3000, 1500)
+    if case == "gap":
+        old += picture(200000, 200000)
+    if case == "damaged":
+        old += picture(5000, 3500)[:16] + bytes(172)
+    if case != "initial":
+        clock.apply(old, 0)
+    key = picture(500000 if case == "stale" else 91500, 90000, case != "not_rap")
+    clock.mark(len(old), 2, None if case == "missing" else resv.pes_clocks(key, 0))
+    chunk = key + audio_pts(90300, 0xc0)
+    assert clock.apply(chunk, len(old) + (188 if case == "skipped" else 0)) is chunk
+    assert not clock.offset
+
+
+def test_discarded_response_cannot_own_the_next_clock(resv):
+    clock = resv.InputClock()
+    old = picture(1500, 0) + picture(3000, 1500)
+    clock.apply(old, 0)
+    for pos in (376, 564):
+        clock.mark(pos, 2, resv.pes_clocks(picture(60000, 58500, True), 0))
+    key = picture(25000, 23500, True)
+    clock.mark(564, 3, resv.pes_clocks(key, 0))
+    assert clock.apply(key, 564) == picture(4500, 3000, True)
+    assert not clock.marks
+
+
+def test_true_rollover_and_malformed_packets(resv):
+    clock = resv.InputClock()
+    base = 1 << 33
+    raw = picture(base-1500, base-3000) + picture(0, base-1500) + picture(1500, 0)
+    assert clock.apply(raw, 0) is raw
+    key = picture(91500, 90000, True)
+    clock.mark(len(raw), 2, resv.pes_clocks(key, 0))
+    assert clock.apply(key, len(raw)) == picture(3000, 1500, True)
+    for packet in (b"\x47\x41\x01\x10" + bytes(184), picture(10, 20, stream=0xbf),
+                   key[:4] + b"\xff" + key[5:], key[:3] + b"\xb0" + key[4:],
+                   pcr_packet(400)[:4] + b"\x01" + pcr_packet(400)[5:]):
+        assert clock.apply(packet, len(raw)+188) == packet
+
+
+def test_disabled_input_alignment_and_non_failover(resv, monkeypatch):
+    assert resv.Stream("a", "ua").upstream.input_clock is None
+    monkeypatch.setattr(resv, "HANDOFF_PTS_MS", 0)
+    assert resv.Stream("a", "ua", rotation=object()).upstream.input_clock is None

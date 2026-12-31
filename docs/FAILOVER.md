@@ -68,7 +68,7 @@ Two switches control the analysis cost when automatic failover is enabled. Both 
 | Minimum increase in startup shortfall (milliseconds) | 750 | `RESV_STARTUP_WEAK_LOSS_MS` | Require this much additional delivery shortfall across the observation period. Range 100 to 5000. |
 | Startup catch-up that resets the observation (milliseconds) | 100 | `RESV_STARTUP_WEAK_GAIN_MS` | Restart the weak-start observation if the feed catches up by this much. Range 10 to 1000. |
 | Minimum slow polls while connecting | 2 | `RESV_STARTUP_WEAK_POLLS` | Require matching provider shortfalls while Dispatcharr is connecting. Switching still requires an active viewer and confirmation. Range 2 to 10. |
-| Maximum video timestamp skew at handoff (milliseconds) | 2000 | `RESV_HANDOFF_PTS_MS` | Check the gap between presentation and decode timestamps on a replacement keyframe. Zero disables repair. Choose 250 to 30,000 ms when enabled. |
+| Maximum video timestamp skew at handoff (milliseconds) | 2000 | `RESV_HANDOFF_PTS_MS` | Check the gap between presentation and decode timestamps on a replacement keyframe. Zero disables both clock alignment and keyframe repair. Choose 250 to 30,000 ms when enabled. |
 | Handoff timestamp confirmation limit (milliseconds) | 250 | `RESV_HANDOFF_WAIT_MS` | Only a suspect replacement keyframe can wait for two following frames. Pass it through unchanged if confirmation takes too long. Range 25 to 500. |
 | Maximum picture reordering at cutover (milliseconds) | 100 | `RESV_HANDOFF_REORDER_MS` | Finish pictures scheduled before a reference frame within the existing switch deadline. Zero disables this check. Range 0 to 250. |
 
@@ -132,6 +132,10 @@ The shortfall must still be growing on a second observation. The worker checks t
 ### Video timing at a handoff
 
 A backup can be ahead of or behind the primary broadcast. The worker preserves that content, including any repeat or skip. A planned cut can finish pictures due before the last reference frame within the existing half-second deadline. The default reordering limit is 100 ms. A disconnect cannot supply missing pictures.
+
+The worker marks the replacement's first byte in the reserve. When playback reaches that byte, it uses the outgoing video cadence and the incoming random-access frame to align the clocks before FFmpeg reads the replacement. One fixed offset moves audio and video timestamps and the program clock together. The adjustment preserves picture reordering and the 33-bit clock rollover. It adds no waiting and leaves the original timing available to the reserve and promotion checks.
+
+Look for `input_clock` in the log. The offset is in 90 kHz ticks. A missing or ambiguous timing reference leaves the replacement unchanged for FFmpeg to handle. Set the handoff timestamp limit to zero to disable both stages.
 
 When the replacement passes validation, the worker checks the outgoing video while the old reserve plays out and for five seconds more. An isolated keyframe can retain the old source’s presentation timestamp (PTS) even though its decode timestamp (DTS) has moved to the new clock. Only a random-access frame with more than two seconds of absolute skew qualifies by default. The worker checks the previous video timestamp, forward DTS steps and the next two pictures on the same video track. If both agree on the presentation offset and the result follows the previous picture, the worker replaces the five PTS bytes. It leaves audio and compressed pictures intact.
 

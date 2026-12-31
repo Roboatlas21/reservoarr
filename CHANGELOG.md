@@ -2,6 +2,11 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.24.0] — 2026-12-30
+
+- Align replacement audio, video and program clocks before FFmpeg reads the new feed. Keep the old reserve on its original timeline and retain real differences in broadcast timing.
+- Log each alignment or fallback. Setting the existing handoff timestamp limit to zero disables both input alignment and keyframe repair. No extra prefill or provider connection is required.
+
 ## [6.23.0] — 2026-12-30
 
 - Count sustained delivery loss while Dispatcharr connects. A weak start can skip recovery grace only after an active viewer, continuing loss and an eligible backup are confirmed. Preserve the existing prefill and recovery path for bursty starts.

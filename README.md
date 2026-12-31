@@ -18,7 +18,8 @@ clocks keep progressing, that allowance can extend to 20 seconds from tune. It e
 seconds of usable reserve. Set the adaptive limit to zero to keep just the initial allowance.
 A persistently weak connection can use the time already spent losing ground during startup.
 The worker still confirms a viewer and a distinct backup before switching. At handoff, it
-checks for an isolated stale video timestamp and preserves natural delays between feeds.
+aligns the replacement's audio and video clocks before FFmpeg reads it, then checks for an
+isolated stale video timestamp. Natural differences in broadcast delay are preserved.
 See [video timing](docs/FAILOVER.md#video-timing-at-a-handoff) for the limits and log messages.
 The worker uses measured handoff times to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
 and by default must show at least 30 seconds of sustained delivery with four refills before it becomes

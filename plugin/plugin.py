@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.23.0"
+    version = "6.24.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -131,7 +131,7 @@ class Plugin:
         ("startup_weak_polls", "Minimum slow polls while connecting", 2, range(2, 11),
          "Require matching provider shortfalls while Dispatcharr is connecting. Switching still requires an active viewer and confirmation."),
         ("handoff_pts_ms", "Maximum video timestamp skew at handoff (milliseconds)", 2000, range(0, 30001),
-         "Check the gap between presentation and decode timestamps on a replacement keyframe. Zero disables repair. Use at least 250 ms when enabled."),
+         "Limit the gap between presentation and decode timestamps on a replacement keyframe. Zero disables both clock alignment and keyframe repair. Use at least 250 ms when enabled."),
         ("handoff_wait_ms", "Handoff timestamp confirmation limit (milliseconds)", 250, range(25, 501),
          "Only a suspect replacement keyframe can wait for two following frames. Pass it through unchanged if confirmation takes too long."),
         ("handoff_reorder_ms", "Maximum picture reordering at cutover (milliseconds)", 100, range(0, 251),
