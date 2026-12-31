@@ -397,7 +397,9 @@ def test_failover_profile_is_explicit_and_keeps_key_out_of_command(box):
         "RESV_STARTUP_IDLE_MS=1500", "RESV_STARTUP_RATE_PCT=50",
         "RESV_STARTUP_WEAK_MS=3500", "RESV_STARTUP_WEAK_RESERVE_MS=250", "RESV_STARTUP_WEAK_LOSS_MS=750",
         "RESV_STARTUP_WEAK_GAIN_MS=100", "RESV_STARTUP_WEAK_POLLS=2", "RESV_HANDOFF_PTS_MS=2000",
-        "RESV_HANDOFF_WAIT_MS=250", "RESV_HANDOFF_REORDER_MS=100", *expected,
+        "RESV_HANDOFF_WAIT_MS=250", "RESV_HANDOFF_REORDER_MS=100",
+        "RESV_DRAIN_STEP_MS=120", "RESV_DRAIN_RESERVE_S=10", "RESV_RECOVERY_SHADOW_S=4",
+        "RESV_RECOVERY_SHADOW_FLOOR_S=10", *expected,
     ]
     assert run(plugin, "generate_profile", automatic_failover=False)["status"] == "ok"
     assert box.profiles == [profile]
@@ -462,7 +464,8 @@ def test_content_profile_settings(box):
                     startup_window_s="15", startup_recovery_s=2, startup_adaptive_s=25,
                     startup_idle_ms="1100", startup_rate_pct=65,
                     startup_weak_ms="4200", startup_weak_loss_ms=850, startup_weak_reserve_ms=180,
-                    startup_weak_gain_ms=125, startup_weak_polls=3, handoff_pts_ms=1800, handoff_wait_ms=200, handoff_reorder_ms=85)
+                    startup_weak_gain_ms=125, startup_weak_polls=3, handoff_pts_ms=1800, handoff_wait_ms=200, handoff_reorder_ms=85,
+                    drain_step_ms="180", drain_reserve_s=11, recovery_shadow_s=5, recovery_shadow_floor_s=12)
     assert settings.keys() <= {f["id"] for f in plugin.fields if f["type"] == "number"}
     run(plugin, "generate_profile", automatic_failover=True, **settings)
     old = box.profiles[0].parameters
@@ -490,7 +493,9 @@ def test_content_profile_settings(box):
                          ("startup_weak_ms", 10001), ("startup_weak_loss_ms", 99),
                          ("startup_weak_reserve_ms", 1001), ("startup_weak_gain_ms", 9),
                          ("startup_weak_polls", 1), ("handoff_reorder_ms", 251), ("handoff_pts_ms", -1), ("handoff_wait_ms", 501),
-                         ("startup_window_s", 31), ("startup_recovery_s", 5), ("startup_recovery_s", -1)):
+                         ("drain_step_ms", -1), ("drain_step_ms", 2001), ("drain_reserve_s", 0), ("drain_reserve_s", 31),
+                         ("recovery_shadow_s", 9), ("recovery_shadow_s", -1), ("recovery_shadow_floor_s", 0),
+                         ("recovery_shadow_floor_s", 61), ("startup_window_s", 31), ("startup_recovery_s", 5), ("startup_recovery_s", -1)):
         with pytest.raises(RuntimeError, match="whole number"):
             run(plugin, "generate_profile", automatic_failover=True, **{field: value})
         assert box.profiles[0].parameters == old

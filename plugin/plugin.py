@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Plugin:
     name = "Reservoarr Failover"
-    version = "6.24.0"
+    version = "6.25.0"
     description = "Roboatlas21 fork. Automatic failover with one active feed per channel, a configurable buffer target, 12s dry exit, stereo AAC and audio gap filling."
     author = "brko7"
     help_url = "https://github.com/Roboatlas21/reservoarr/blob/feat/dispatcharr-automatic-failover/docs/FAILOVER.md"
@@ -135,7 +135,15 @@ class Plugin:
         ("handoff_wait_ms", "Handoff timestamp confirmation limit (milliseconds)", 250, range(25, 501),
          "Only a suspect replacement keyframe can wait for two following frames. Pass it through unchanged if confirmation takes too long."),
         ("handoff_reorder_ms", "Maximum picture reordering at cutover (milliseconds)", 100, range(0, 251),
-         "Finish pictures scheduled before a reference frame within the existing switch deadline. Zero disables this check. "
+         "Finish pictures scheduled before a reference frame within the existing switch deadline. Zero disables this check."),
+        ("drain_step_ms", "Persistent drain per ten seconds (milliseconds)", 120, range(2001),
+         "Require both delivery and peak reserve to lose at least this much on three consecutive comparisons. Zero disables this check."),
+        ("drain_reserve_s", "Persistent drain reserve threshold (seconds)", 10, range(1, 31),
+         "Consider a sustained drain at or below this reserve. Allow extra time for a slow measured handoff."),
+        ("recovery_shadow_s", "Log-only recovery window (seconds)", 4, range(9),
+         "Record whether the current reserve could cover this wait at a confirmed switch. Never delays playback or switching. Zero disables logging."),
+        ("recovery_shadow_floor_s", "Log-only reserve after waiting (seconds)", 10, range(1, 61),
+         "Protect at least this much reserve when evaluating a possible wait. A slow handoff raises the required reserve. "
          "Save and run Generate Stream Profile to apply these settings."),
     )
     reserve_wait_options = {"0": "Off (0 seconds)", "0.5": "0.5 seconds", "1": "1 second",

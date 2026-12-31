@@ -193,6 +193,10 @@ FAILOVER = os.getenv("RESV_FAILOVER") == "1"
 FAILOVER_MIN_S = env_num("RESV_FAILOVER_MIN_S", 12.0, above=True)
 FAILOVER_RESERVE_S = env_num("RESV_FAILOVER_RESERVE_S", 10.0, above=True)
 FAILOVER_OPEN_S = env_num("RESV_FAILOVER_OPEN_S", 8.0, above=True)
+DRAIN_STEP_MS = min(2000, env_num("RESV_DRAIN_STEP_MS", 120, int))
+DRAIN_RESERVE_S = min(30, env_num("RESV_DRAIN_RESERVE_S", 10, int, low=1))
+RECOVERY_SHADOW_S = min(8, env_num("RESV_RECOVERY_SHADOW_S", 4, int))
+RECOVERY_SHADOW_FLOOR_S = min(60, env_num("RESV_RECOVERY_SHADOW_FLOOR_S", 10, int, low=1))
 SWITCH_TIMEOUT_S = 16             # Dispatcharr may wait 15s for the channel owner
 ATTACH_TIMEOUT_S = 5
 MANUAL_ATTACH_S = 1.5
@@ -3198,6 +3202,35 @@ def loss_threshold(reserve, measured=None):
     return FAILOVER_MIN_S
 
 
+def persistent_drain(history, now):
+    """Compare best delivery and highest reserve in four complete ten-second periods.
+
+    A constant 0.98x input loses 200 ms every ten seconds even after the
+    one-minute shortfall stops increasing. Measure loss before window expiry.
+    """
+    if not DRAIN_STEP_MS or not history or now - history[0][1] < 40:
+        return None
+    debt = [math.inf] * 4
+    peak = [-math.inf] * 4
+    _, _, lag, reserve = history[-1]
+    recent = None
+    for _, t, loss, bank in reversed(history):
+        age = now - t
+        if age >= 40:
+            break
+        i = int(age // 10)
+        debt[i] = min(debt[i], loss)
+        peak[i] = max(peak[i], bank)
+        if recent is None and age >= 5:
+            recent = lag - loss, bank - reserve
+    step = DRAIN_STEP_MS / 1000
+    if recent is None or min(recent) < step / 2:
+        return None
+    if any(debt[i] - debt[i + 1] < step or peak[i + 1] - peak[i] < step for i in range(3)):
+        return None
+    return debt[0] - debt[3], peak[3] - peak[0]
+
+
 class ReserveTrend:
     """Log-only comparison using completed input peaks, even below the refill threshold."""
 
@@ -3625,7 +3658,7 @@ class AnalysisTrace:
             f"budget={handoff_budget(rot.recovery_s):.2f}s input_wait={waited - self.waited:.2f}s "
             f"pipe_idle={age} pending_bytes={pending} processing={int(up.processing)} "
             f"check_ms={(now - sampled_at) * 1000:.0f} decision={decision} {up.analysis_check}{detail} "
-            f"trickling={int(up.trickling)}", stderr=False)
+            f"trickling={int(up.trickling)} slow_drain={int(up.drain_trend is not None)}", stderr=False)
         self.last, self.media, self.waited = now, media, waited
 
 
@@ -4067,6 +4100,8 @@ class SwitchingUpstream(Upstream):
     reordered = 0
     audio_start = None
     trickling = False
+    drain_trend = None
+    dispatch_active = False
     initial_open = True
 
     def drain(self, r):
@@ -4374,6 +4409,7 @@ class SwitchingUpstream(Upstream):
         Keep at most a minute so old dips cannot trigger a later switch.
         """
         self.trickling = False
+        self.drain_trend = None
         if (live is None or live is not self.response or self.probe is not None
                 or self.reservoir.full or self.cushion is None or self.parser.cum_pcr <= 0):
             history.clear()
@@ -4404,7 +4440,29 @@ class SwitchingUpstream(Upstream):
                     break
                 end, last = t, debt
         history.append((live, now, lag, reserve))
+        last = self.rotation.last_write
+        if 0 < reserve <= self.drain_limit() and last is not None and now - last < 1:
+            self.drain_trend = persistent_drain(history, now)
         return lag - min(mark for _, _, mark, _ in history)
+
+    def drain_limit(self):
+        return max(DRAIN_RESERVE_S, handoff_budget(self.rotation.recovery_s) + 1)
+
+    def recovery_shadow(self, history, now, loss):
+        """Record eligibility only. The current feed closes on the normal schedule."""
+        if not RECOVERY_SHADOW_S or not history:
+            return
+        reserve = history[-1][3]
+        floor = max(RECOVERY_SHADOW_FLOOR_S, handoff_budget(self.rotation.recovery_s) + 1)
+        last = self.rotation.last_write
+        progress = any(now - t <= 2 and t - lag < history[-1][1] - history[-1][2] - .01
+                       for _, t, lag, _ in reversed(history))
+        eligible = (self.dispatch_active and now - history[0][1] >= 20 and loss >= FAILOVER_MIN_S
+                    and reserve >= floor + RECOVERY_SHADOW_S and last is not None and now - last < .5
+                    and progress)
+        log(f"failover: recovery shadow stream={self.rotation.current} would_wait={int(eligible)} "
+            f"reserve={reserve:.2f}s floor={floor:.2f}s window={RECOVERY_SHADOW_S}s "
+            f"loss={loss:.2f}s media_progress={int(progress)} action=switch", stderr=False)
 
     def recovery_floor(self):
         # Time to get usable video, excluding the 1.5 s for confirmation.
@@ -4416,6 +4474,8 @@ class SwitchingUpstream(Upstream):
             reserve = min(reserve, startup.usable)
         if self.trickling and reserve <= self.recovery_floor():
             return min(0.5, FAILOVER_MIN_S)
+        if self.drain_trend is not None and reserve <= self.drain_limit():
+            return min(3 * DRAIN_STEP_MS / 1000, loss_threshold(reserve, self.rotation.recovery_s))
         return loss_threshold(reserve, self.rotation.recovery_s)
 
     def ready_for_switch(self, live, shortfall=0.0):
@@ -4496,7 +4556,7 @@ class SwitchingUpstream(Upstream):
             confirm = prior is not None and prior[0] is live and prior[1] == early
             # Only act if the source is still losing ground. A burst that
             # catches up or a feed back at real time cancels confirmation.
-            if confirm and early and loss <= prior[2] + 0.01:
+            if confirm and early and not self.loss_confirmed(prior, loss, history):
                 self.analysis_check = "check=loss_not_growing"
                 trace.record(now, loss, "cancel")
                 continue
@@ -4505,21 +4565,21 @@ class SwitchingUpstream(Upstream):
                 continue
             if not confirm:
                 trace.record(now, loss, "candidate")
-                previous = (live, early, loss)
+                previous = (live, early, loss, self.drain_trend, history[-1] if history else None)
                 continue
             # The API calls can span a whole refill, including a fresh pacer
             # sample. Recompute the debt locally, even if pending bytes are zero.
             with self.lock:
                 if early:
                     shortfall = loss = self.input_shortfall(live, history, time.monotonic())
-                recovered = early and loss <= prior[2] + 0.01
+                recovered = early and not self.loss_confirmed(prior, loss, history)
                 switch = not recovered and self.ready_for_switch(live, shortfall)
                 startup = self.startup
                 defer = switch and startup is not None and startup.observe(self, loss, confirmed=True)
                 if switch and not defer:
                     self.analysis_cut = live
             if defer:
-                previous = (live, early, loss)
+                previous = (live, early, loss, self.drain_trend, history[-1] if history else None)
                 poll = startup.next_poll(self.rotation.last_write)
                 trace.record(now, loss, "startup_defer")
                 continue
@@ -4529,6 +4589,12 @@ class SwitchingUpstream(Upstream):
                 continue
             trace.record(now, loss, "switch")
             if early:
+                if self.drain_trend is not None:
+                    fall, drop = self.drain_trend
+                    log(f"failover: persistent drain stream={self.rotation.current} loss_growth={fall:.3f}s "
+                        f"reserve_drop={drop:.3f}s step_ms={DRAIN_STEP_MS} limit={self.drain_limit():.2f}s",
+                        stderr=False)
+                self.recovery_shadow(history, time.monotonic(), loss)
                 log(f"failover: upstream shortfall {loss:.1f}s, local reserve {self.cushion[0]:.1f}s")
             else:
                 log("failover: Dispatcharr reports buffering with zero client buffer and low local reserve")
@@ -4542,6 +4608,17 @@ class SwitchingUpstream(Upstream):
                     continue
                 self.force.set()
             abort_read(live)
+
+    def loss_confirmed(self, prior, loss, history):
+        if loss > prior[2] + .01:
+            return True
+        # A moving minimum can flatten the reported shortfall. Only allow
+        # this exception on two matching drain observations, including
+        # the fresh sample after the Dispatcharr checks. A refill vetoes it.
+        if prior[3] is None or self.drain_trend is None or not history:
+            return False
+        _, _, lag, reserve = history[-1]
+        return lag > prior[4][2] + .001 and reserve <= prior[4][3] + .01
 
     def stall_watchdog(self):
         if STALL_S > 0:
@@ -5087,6 +5164,8 @@ def serve_channel(listener, channel):
     log(f"failover: worker {os.getpid()} serving channel {channel} stream={rotation.current} "
         f"target={TARGET_S:g}s extra_wait={RESERVE_WAIT_S:g}s floor={FLOOR:g}x headstart={HEADSTART_S:g}s "
         f"loss_limit={FAILOVER_MIN_S:g}s low_reserve={FAILOVER_RESERVE_S:g}s "
+        f"drain_step_ms={DRAIN_STEP_MS} drain_reserve={DRAIN_RESERVE_S}s "
+        f"recovery_shadow={RECOVERY_SHADOW_S}s shadow_floor={RECOVERY_SHADOW_FLOOR_S}s "
         f"startup_window={STARTUP_WINDOW_S}s startup_recovery={STARTUP_RECOVERY_S}s "
         f"weak_ms={STARTUP_WEAK_MS} weak_reserve_ms={STARTUP_WEAK_RESERVE_MS} "
         f"weak_loss_ms={STARTUP_WEAK_LOSS_MS} weak_gain_ms={STARTUP_WEAK_GAIN_MS} "

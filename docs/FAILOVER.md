@@ -70,6 +70,10 @@ Two switches control the analysis cost when automatic failover is enabled. Both 
 | Minimum slow polls while connecting | 2 | `RESV_STARTUP_WEAK_POLLS` | Require matching provider shortfalls while Dispatcharr is connecting. Switching still requires an active viewer and confirmation. Range 2 to 10. |
 | Maximum video timestamp skew at handoff (milliseconds) | 2000 | `RESV_HANDOFF_PTS_MS` | Check the gap between presentation and decode timestamps on a replacement keyframe. Zero disables both clock alignment and keyframe repair. Choose 250 to 30,000 ms when enabled. |
 | Handoff timestamp confirmation limit (milliseconds) | 250 | `RESV_HANDOFF_WAIT_MS` | Only a suspect replacement keyframe can wait for two following frames. Pass it through unchanged if confirmation takes too long. Range 25 to 500. |
+| Persistent drain per ten seconds (milliseconds) | 120 | `RESV_DRAIN_STEP_MS` | Minimum loss on each of three consecutive comparisons. Range 0 to 2000. Zero disables the extra trigger. |
+| Persistent drain reserve threshold (seconds) | 10 | `RESV_DRAIN_RESERVE_S` | Consider the drain when the reserve reaches this level or the handoff budget plus one second, whichever is higher. Range 1 to 30. |
+| Log-only recovery window (seconds) | 4 | `RESV_RECOVERY_SHADOW_S` | Evaluate a possible wait at a confirmed switch. Zero disables logging. Range 0 to 8. |
+| Log-only reserve after waiting (seconds) | 10 | `RESV_RECOVERY_SHADOW_FLOOR_S` | Reserve to protect in addition to the proposed wait. Range 1 to 60. |
 | Maximum picture reordering at cutover (milliseconds) | 100 | `RESV_HANDOFF_REORDER_MS` | Finish pictures scheduled before a reference frame within the existing switch deadline. Zero disables this check. Range 0 to 250. |
 
 Turning a switch off writes zero for its duration variables in the generated command. The plugin retains the configured values for the next time you turn it on. Set minimum height to zero to remove the promotion floor.
@@ -127,7 +131,17 @@ The worker initially budgets six seconds for a handoff and 1.5 seconds for obser
 
 When the remaining reserve falls within the estimated recovery time (initially six seconds), a sustained trickle can trigger confirmation sooner. The program clock must advance across at least three polls covering about 1.5 to 3 seconds. The deficit must grow by at least half a second while the reserve falls by at least half a second. This also applies after startup protection ends. A silent interval between bursts cannot satisfy this rule. Look for `trickling=1` in the sample log.
 
-The shortfall must still be growing on a second observation. The worker checks the viewer, session, source and availability of a distinct alternative through the local API. It measures the shortfall again after those lookups. If a burst has caught up or the shortfall is no longer growing, the switch is canceled. A healthy client buffer is expected. The old feed gets up to half a second to finish a video packet before the connection closes. Buffered video continues playing while the normal fetcher opens and verifies the backup.
+Ordinarily the shortfall must still be growing on a second observation. The worker checks the viewer, session, source and availability of a distinct alternative through the local API. It measures the shortfall again after those lookups. A catch-up burst can cancel a pending switch. A healthy client buffer is expected. The old feed gets up to half a second to finish a video packet before the connection closes. Buffered video continues playing while the normal fetcher opens and verifies the backup.
+
+#### Persistent drain
+
+A source running at 98% of real time loses 1.2 seconds every minute. Once the oldest samples expire, the rolling shortfall can stay constant even as the reserve continues to shrink. The worker compares four consecutive ten-second windows from the same response. Both the best delivery level and the peak reserve must fall by at least 120 ms on each comparison. Both must also lose at least half that amount over the latest five seconds. The additional check requires recent output, a positive low reserve and a shortfall of at least three steps unless the normal threshold is already lower.
+
+When the rolling loss flattens, both checks must still show a drain, with fresh loss against wall time and no reserve rebound. The worker checks again after the API calls. Look for `slow_drain=1` on samples and `persistent drain` at the switch. This uses the existing observation history and does not delay startup.
+
+#### Log-only recovery check
+
+At a confirmed shortfall the worker records `recovery shadow`. A value of `would_wait=1` means the feed had at least 20 seconds of history, active output in the last half second, recent media progress, the full shortfall threshold and room for the proposed wait. The protected reserve is the larger of the configured floor and the handoff budget plus one second. With default settings and no prior measurement this requires 14 seconds. The switch still happens immediately. The log records eligibility only. It cannot establish whether the old feed would have recovered after its connection closed.
 
 ### Video timing at a handoff
 

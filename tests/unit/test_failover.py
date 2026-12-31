@@ -1169,6 +1169,110 @@ def test_input_shortfall_switches_before_client_drain(resv, trickle, monkeypatch
         assert f"cushion_remaining={budget}" in trace
 
 
+@pytest.mark.parametrize("rate", [.85, .90, .95, .98])
+def test_steady_drain_switches_after_the_minute_loss_plateaus(resv, startup, rate):
+    up, _, clock, watch = startup
+
+    def tick(now):
+        up.parser.cum_pcr = 20 + now * rate
+        up.cushion = (20 - now * (1 - rate), 0, now)
+        up.rotation.last_write = now
+        up.parser.video.last = int(up.parser.cum_pcr * 90000)
+
+    logs = watch(tick, until=12 / (1 - rate))
+    assert 9.7 <= up.cushion[0] <= 10 and clock.now > 60
+    assert "persistent drain stream=1" in logs and "slow_drain=1" in logs
+    assert "would_wait=0" in logs
+    resv.abort_read.assert_called_once_with(up.response)
+
+
+@pytest.mark.parametrize("pattern", ["disabled", "healthy", "flat-bank", "flat-input", "new", "full",
+                                  "stale", "large", "short", "refill", "custom"])
+def test_persistent_drain_needs_independent_evidence(resv, trickle, monkeypatch, pattern):
+    up, _, _ = trickle
+    if pattern in ("disabled", "custom"):
+        monkeypatch.setattr(resv, "DRAIN_STEP_MS", 0 if pattern == "disabled" else 350)
+    history = deque()
+    for i in range(101):
+        t = i * (.3 if pattern == "short" else .5)
+        if i == 70 and pattern == "new":
+            up.response = Mock()
+        up.reservoir.bytes = 2**32 if i == 70 and pattern == "full" else 500
+        up.rotation.last_write = 0 if pattern == "stale" else t
+        loss = .02 * t
+        if pattern == "healthy":
+            loss = t % 6
+        if pattern == "refill" and i == 100:
+            loss = 0
+        reserve = (20 if pattern == "large" else 9) - (0 if pattern == "flat-bank" else loss)
+        up.cushion = (reserve, 0, t)
+        up.parser.cum_pcr = 30 + t - (0 if pattern == "flat-input" else loss)
+        up.input_shortfall(up.response, history, t)
+        if pattern == "healthy":
+            assert up.drain_trend is None
+    assert up.drain_trend is None
+
+
+@pytest.mark.parametrize("veto", ["disabled", "no-viewer", "no-backup", "refill", "manual", "realtime"])
+def test_drain_rechecks_delivery_and_dispatcharr(resv, trickle, startup, monkeypatch, veto):
+    up, state, clock, watch = startup
+    _, api, _ = trickle
+    if veto == "disabled":
+        monkeypatch.setattr(resv, "DRAIN_STEP_MS", 0)
+    if veto == "no-viewer":
+        state["client_count"] = 0
+    if veto == "no-backup":
+        api.sources.return_value = ([1], {1: "a"})
+
+    def status(**kwargs):
+        if api.sources.called and veto == "refill":
+            up.parser.cum_pcr = 20 + clock.now
+            up.cushion = (20, 0, clock.now)
+        if api.sources.called and veto == "manual":
+            up.rotation.external = True
+        return state
+
+    api.status.side_effect = status
+
+    def tick(now):
+        loss = min(now, 100) / 10 if veto == "realtime" else now / 10
+        up.parser.cum_pcr = 20 + now - loss
+        up.parser.video.last = int(up.parser.cum_pcr * 90000)
+        up.rotation.last_write = now
+        up.cushion = (20 - loss, 0, now)
+
+    logs = watch(tick, until=105)
+    if veto in ("refill", "manual", "no-backup"):
+        assert api.sources.called
+    assert "decision=switch" not in logs
+    resv.abort_read.assert_not_called()
+
+
+@pytest.mark.parametrize(("window", "floor", "recovery", "expected"), [
+    (4, 10, None, 1), (4, 15, None, 0), (4, 10, 12, 0), (0, 10, None, None),
+])
+def test_recovery_shadow_never_waits_or_reorders(resv, startup, monkeypatch, window, floor, recovery, expected):
+    up, _, clock, watch = startup
+    monkeypatch.setattr(resv, "RECOVERY_SHADOW_S", window)
+    monkeypatch.setattr(resv, "RECOVERY_SHADOW_FLOOR_S", floor)
+    up.rotation.recovery_s = recovery
+
+    def tick(now):
+        up.parser.cum_pcr = 30 + now / 2
+        up.parser.video.last = int(up.parser.cum_pcr * 90000)
+        up.rotation.last_write = now
+        up.cushion = (30 - now / 2, 0, now)
+
+    logs = watch(tick, until=29)
+    assert clock.now == 25 and "decision=switch" in logs
+    resv.abort_read.assert_called_once_with(up.response)
+    if expected is None:
+        assert "recovery shadow" not in logs
+    else:
+        assert f"recovery shadow stream=1 would_wait={expected}" in logs
+    up.rotation.api.switch.assert_not_called()
+
+
 def test_tiny_reserve_switches_while_video_remains(resv, trickle, monkeypatch):
     up, api, state = trickle
     state.update(state="active", cushion_remaining=2.7, clients=[dict(bytes_sent=242, ip_address="private")])

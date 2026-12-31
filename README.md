@@ -21,7 +21,10 @@ The worker still confirms a viewer and a distinct backup before switching. At ha
 aligns the replacement's audio and video clocks before FFmpeg reads it, then checks for an
 isolated stale video timestamp. Natural differences in broadcast delay are preserved.
 See [video timing](docs/FAILOVER.md#video-timing-at-a-handoff) for the limits and log messages.
-The worker uses measured handoff times to switch earlier when the reserve runs low. A replacement starts playing immediately after validation
+The worker uses measured handoff times to switch earlier when the reserve runs low.
+It also detects [persistent reserve drainage](docs/FAILOVER.md#persistent-drain) over four ten-second windows.
+The log-only recovery window records when a wait might be possible without delaying the actual switch.
+A replacement starts playing immediately after validation
 and by default must show at least 30 seconds of sustained delivery with four refills before it becomes
 the first choice for the next tune. Normal promotion allows a delivery deficit up to 500 ms and
 an estimated reserve loss up to 300 ms per 30 seconds, measured across refill peaks.

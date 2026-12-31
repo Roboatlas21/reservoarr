@@ -2,6 +2,12 @@
 
 All notable changes to `reservoarr.py`. Each version's invariants are earned by a real production failure — read this before changing the script.
 
+## [6.25.0] — 2026-12-31
+
+- Detect steady loss of incoming media and falling reserve across four ten-second periods, even when the rolling shortfall plateaus. Confirm the drain again after checking the viewer and alternate source.
+- Log whether a confirmed switch had room for a four-second recovery window. This observation never delays a switch or opens a second provider connection.
+- Expose both checks in the plugin. Save and generate the stream profile to apply custom values.
+
 ## [6.24.0] — 2026-12-30
 
 - Align replacement audio, video and program clocks before FFmpeg reads the new feed. Keep the old reserve on its original timeline and retain real differences in broadcast timing.
